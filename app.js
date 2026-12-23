@@ -577,13 +577,15 @@
       <div class="card"><h2>Backup</h2>
         <p class="small ${daysSince === null || daysSince > 7 ? "bad" : "muted"}">${daysSince === null ? "⚠️ Never backed up." : `Last backup ${daysSince === 0 ? "today" : daysSince + " day(s) ago"}.`} All records are stored on this device only — download a backup at least weekly and keep it on Google Drive or WhatsApp to yourself.</p>
         <div class="row"><button class="btn flame" data-act="backup">⬇️ Download backup</button><label class="btn ghost" style="margin:0;color:var(--navy)">⬆️ Restore<input type="file" id="restoreFile" accept="application/json" hidden></label><button class="btn ghost" data-act="csvall">All sales CSV</button></div>
+        <p class="small muted" style="margin:12px 0 6px">The app also saves an automatic copy every hour (last 48 hours) on this device.</p>
+        <button class="btn ghost" data-act="snapshots">Restore an hourly copy</button>
       </div>
       <div class="card"><h2>Speedpoint (card machine)</h2>
         <p class="small">For now, choose <b>Card</b> when ringing up a sale, charge the amount on the speedpoint, and at closing enter the speedpoint's end-of-day total under <b>Cash-up</b> — the system shows any difference.</p>
         <p class="small muted">Direct link (amount sent to the machine automatically) is possible with a Yoco machine once Neshy Trading is approved for Yoco's developer integration. Ask Chuma to set it up when ready.</p>
       </div>
       <div class="card"><h2>Danger zone</h2><button class="btn danger" data-act="reset">Delete all data on this device</button></div>
-      <p class="small muted" style="text-align:center">Neshy Trading system v1.0 · ${S.sales.length} sales · ${S.deliveries.length} deliveries · ${S.expenses.length} expenses</p>`;
+      <p class="small muted" style="text-align:center">Neshy Trading system v1.1 · checks for updates hourly · ${S.sales.length} sales · ${S.deliveries.length} deliveries · ${S.expenses.length} expenses</p>`;
   }
 
   async function addProduct() {
@@ -682,6 +684,20 @@
         a.href = URL.createObjectURL(new Blob([JSON.stringify(S, null, 1)], { type: "application/json" }));
         a.download = `neshy-backup-${today()}.json`; a.click(); toast("Backup downloaded"); render(); break;
       }
+      case "snapshots": {
+        const keys = await listSnapshots();
+        if (!keys.length) { toast("No hourly copies yet"); return; }
+        if (!(await askPin("Restoring an hourly copy"))) return;
+        let chosen = null;
+        await modal(`<h3>Hourly copies</h3><p class="muted small">Pick a point in time to go back to. This replaces the current data on this device.</p>
+          <select name="k">${keys.map((k) => { const [d, h] = k.slice(5).split("T"); return `<option value="${k}">${niceDate(d)} · ${h}:00</option>`; }).join("")}</select>`,
+          (fd) => { chosen = fd.k; return null; });
+        if (!chosen) return;
+        const snap = await getSnapshot(chosen);
+        if (!snap || !snap.data) { toast("That copy couldn't be read"); return; }
+        if (!confirm(`Go back to ${chosen.slice(5).replace("T", " ")}:00 (${snap.sales} sales)?`)) return;
+        S = migrate(snap.data); save(); toast("Restored hourly copy"); render(); break;
+      }
       case "reset": {
         if (!(await askPin("Deleting all data"))) return;
         const word = prompt('This deletes every sale, delivery and expense on this device. Type DELETE to confirm.');
@@ -720,6 +736,56 @@
   });
   document.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.id === "unlockPin") $("[data-act=unlock]").click(); });
 
+  /* ---------------- hourly auto-update ---------------- */
+  const HOUR = 60 * 60 * 1000;
+  let swReg = null, updateWaiting = false, lastDay = today();
+  // "idle" = nobody is mid-sale or typing in a form, so a refresh can't lose work
+  const idle = () => !Object.values(ui.cart).some((q) => q > 0) && !$("#modal").open &&
+    !(document.activeElement && /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName));
+
+  async function snapshot() {
+    try {
+      const db = await idb(), d = new Date(), key = `snap-${today()}T${pad(d.getHours())}`;
+      await new Promise((res) => {
+        const tx = db.transaction(DB.store, "readwrite");
+        tx.objectStore(DB.store).put({ at: d.toISOString(), sales: S.sales.length, data: JSON.parse(JSON.stringify(S)) }, key);
+        tx.oncomplete = tx.onerror = res;
+      });
+      const old = (await listSnapshots()).slice(48);            // keep the newest 48 hourly copies
+      if (old.length) { const tx = db.transaction(DB.store, "readwrite"); old.forEach((k) => tx.objectStore(DB.store).delete(k)); }
+    } catch (e) { /* snapshots are best-effort */ }
+  }
+  async function listSnapshots() {
+    try {
+      const db = await idb(), store = db.transaction(DB.store).objectStore(DB.store);
+      const keys = await new Promise((res) => { const rq = store.getAllKeys(); rq.onsuccess = () => res(rq.result); });
+      return keys.filter((k) => String(k).startsWith("snap-")).sort().reverse();
+    } catch (e) { return []; }
+  }
+  async function getSnapshot(key) {
+    const db = await idb();
+    return new Promise((res) => { const rq = db.transaction(DB.store).objectStore(DB.store).get(key); rq.onsuccess = () => res(rq.result); rq.onerror = () => res(null); });
+  }
+
+  function hourlyTick() {
+    snapshot();
+    if (swReg) swReg.update().catch(() => {});            // look for a new version of the app
+    if (updateWaiting && idle()) { location.reload(); return; }
+    if (idle()) render();                                  // refresh figures, stock pill, dates
+  }
+  function minuteTick() {
+    const t = today();
+    if (t !== lastDay) {                                    // midnight: roll every screen over to the new day
+      if (ui.todayDate === lastDay) ui.todayDate = t;
+      if (ui.cashDate === lastDay) ui.cashDate = t;
+      if (ui.anchor === lastDay) ui.anchor = t;
+      if (ui.saleDate === t) ui.saleDate = null;
+      lastDay = t;
+      if (idle()) render(); else header();
+    }
+    if (updateWaiting && idle() && document.visibilityState === "hidden") location.reload();
+  }
+
   /* ---------------- start ---------------- */
   (async () => {
     const data = await load();
@@ -727,11 +793,23 @@
     if (!data) save();
     render();
     if (ui.tab === "money") updateCashCalc();
-    if ("serviceWorker" in navigator && location.protocol.startsWith("http")) navigator.serviceWorker.register("sw.js").catch(() => {});
+    if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
+      navigator.serviceWorker.register("sw.js").then((reg) => {
+        swReg = reg;
+        reg.addEventListener("updatefound", () => {
+          const w = reg.installing;
+          if (w) w.addEventListener("statechange", () => { if (w.state === "installed" && navigator.serviceWorker.controller) updateWaiting = true; });
+        });
+      }).catch(() => {});
+    }
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    setTimeout(snapshot, 5000);
+    setInterval(hourlyTick, HOUR);
+    setInterval(minuteTick, 60 * 1000);
+    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") minuteTick(); });
   })();
   // re-run cash maths after each render of the money tab
   const _render = render;
   render = function () { _render(); if (ui.tab === "money") updateCashCalc(); };
-  window.__neshy = { get state() { return S; }, report, gasStock };
+  window.__neshy = { get state() { return S; }, report, gasStock, listSnapshots, get ui() { return ui; } };
 })();
