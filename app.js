@@ -437,7 +437,7 @@
     return `
       <div class="row between no-print" style="margin-bottom:10px">
         <div class="row"><button class="btn ghost" data-act="tday" data-v="-1">‹</button><input type="date" id="todayPick" value="${d}" style="width:auto"><button class="btn ghost" data-act="tday" data-v="1">›</button></div>
-        <div class="row"><button class="btn ghost" data-act="paper">✍️ Capture paper sheet</button><button class="btn ghost" data-act="print">🖨️ Print</button></div>
+        <div class="row"><button class="btn ghost" data-act="paper">✍️ Capture paper sheet</button><button class="btn ghost" data-act="xlsxday">📊 Excel</button><button class="btn ghost" data-act="print">🖨️ Print</button></div>
       </div>
       <h2>${niceDate(d)}</h2>
       <div class="kpis">
@@ -558,7 +558,8 @@
         </tbody></table>
         <label>Note</label><input id="cuNote" value="${esc(saved.note || "")}" placeholder="e.g. R50 short — change given wrong">
         <button class="btn flame block" style="margin-top:14px" data-act="savecash" data-cashsales="${rp.byPay.cash}" data-cashexp="${cashExp}" data-card="${rp.byPay.card}">${saved.id ? "Update cash-up" : "Save cash-up"}</button>
-        ${saved.id ? `<p class="small muted" style="margin:8px 0 0">Saved ${new Date(saved.savedAt).toLocaleString("en-ZA")}</p>` : ""}
+        ${saved.id ? `<p class="small muted" style="margin:8px 0 0">Saved ${new Date(saved.savedAt).toLocaleString("en-ZA")}</p>
+        <button class="btn ghost block" style="margin-top:10px" data-act="xlsxcash">📤 Send today's report (Excel) to WhatsApp / email</button>` : ""}
       </div>
       <div class="card"><div class="row between"><h3 style="margin:0">Expenses · ${parse(d).toLocaleDateString("en-ZA", { month: "long", year: "numeric" })}</h3><button class="btn ghost" data-act="expense">+ Expense</button></div>
         ${mExp.length ? mExp.map((e) => `<div class="list-item"><div><b>${shortDate(e.date)}</b> · ${esc(e.category)} <span class="tag ${e.paidWith}">${e.paidWith}</span><div class="muted small">${esc(e.note || "")}</div></div><div style="text-align:right"><b>${R(num(e.amount))}</b><br><button class="link small" data-act="delexp" data-id="${e.id}">delete</button></div></div>`).join("")
@@ -622,7 +623,7 @@
         <div class="seg">${[["day", "Daily"], ["week", "Weekly"], ["month", "Monthly"]].map(([k, l]) => `<button data-act="period" data-v="${k}" class="${ui.period === k ? "on" : ""}">${l}</button>`).join("")}</div>
         <div class="row"><button class="btn ghost" data-act="pmove" data-v="-1">‹</button><input type="date" id="anchorPick" value="${ui.anchor}" style="width:auto"><button class="btn ghost" data-act="pmove" data-v="1">›</button></div>
       </div>
-      <div class="row between"><h2>${label}</h2><div class="row no-print"><button class="btn ghost" data-act="csv">⬇️ CSV</button><button class="btn ghost" data-act="print">🖨️ Print</button></div></div>
+      <div class="row between"><h2>${label}</h2><div class="row no-print"><button class="btn flame" data-act="xlsx">📊 Excel</button><button class="btn ghost" data-act="xlsxshare">📤 Share Excel</button><button class="btn ghost" data-act="csv">CSV</button><button class="btn ghost" data-act="print">🖨️</button></div></div>
       <div class="kpis">
         <div class="kpi dark"><small>Sales</small><b>${R(rp.revenue)}</b>${delta(rp.revenue, prev.revenue)}</div>
         <div class="kpi"><small>Gross profit</small><b>${R(Math.round(rp.gross))}</b><span class="small muted">${rp.revenue ? fmt((rp.gross / rp.revenue) * 100, 0) + "% margin" : ""}</span></div>
@@ -708,7 +709,7 @@
       </div>
       <div class="card"><h2>Backup</h2>
         <p class="small ${daysSince === null || daysSince > 7 ? "bad" : "muted"}">${daysSince === null ? "⚠️ Never backed up." : `Last backup ${daysSince === 0 ? "today" : daysSince + " day(s) ago"}.`} All records are stored on this device only — download a backup at least weekly and keep it on Google Drive or WhatsApp to yourself.</p>
-        <div class="row"><button class="btn flame" data-act="backup">⬇️ Download backup</button><label class="btn ghost" style="margin:0;color:var(--navy)">⬆️ Restore<input type="file" id="restoreFile" accept="application/json" hidden></label><button class="btn ghost" data-act="csvall">All sales CSV</button></div>
+        <div class="row"><button class="btn flame" data-act="backup">⬇️ Download backup</button><label class="btn ghost" style="margin:0;color:var(--navy)">⬆️ Restore<input type="file" id="restoreFile" accept="application/json" hidden></label><button class="btn ghost" data-act="csvall">All sales CSV</button><button class="btn ghost" data-act="xlsxall">📊 Everything in Excel</button></div>
         <p class="small muted" style="margin:12px 0 6px">The app also saves an automatic copy every hour (last 48 hours) on this device.</p>
         <div class="row"><button class="btn flame" data-act="recover">🔎 Find lost records</button><button class="btn ghost" data-act="snapshots">Restore an hourly copy</button>
         <label class="btn ghost" style="margin:0;color:var(--navy)">➕ Merge a backup file<input type="file" id="mergeFile" accept="application/json" hidden></label></div>
@@ -806,6 +807,74 @@
     toast(`✅ Brought back ${n} record${n === 1 ? "" : "s"}`);
   }
 
+  /* ---------------- Excel reports ---------------- */
+  const B = (v) => ({ v, s: "bold" }), M = (v) => ({ v: r2(v || 0), s: "money" }), BM = (v) => ({ v: r2(v || 0), s: "boldmoney" });
+  function excelWorkbook(start, end, label) {
+    const rp = report(start, end), shop = S.settings.shopName || "Neshy Trading";
+    const made = new Date().toLocaleString("en-ZA");
+    const summary = [
+      [{ v: `${shop} · ${label}`, s: "title" }], [`${niceDate(start)}${start !== end ? " to " + niceDate(end) : ""}`], [`Created ${made}`], [],
+      [B("Sales"), BM(rp.revenue)], ["Transactions", rp.count], ["Cylinders filled / items sold", rp.units], ["Gas sold (kg)", r2(rp.kgSold)],
+      ["Average sale", M(rp.count ? rp.revenue / rp.count : 0)], [],
+      [B("Paid by")], ["Cash", M(rp.byPay.cash)], ["Card (speedpoint)", M(rp.byPay.card)], ["EFT", M(rp.byPay.eft)], [],
+      [B("Profit")], ["Sales", M(rp.revenue)], [`Cost of gas sold (${fmt(rp.kgSold)} kg × R${fmt(r2(rp.costKg), 2)})`, M(-rp.cogs)],
+      [B("Gross profit"), BM(rp.gross)], ["Expenses", M(-rp.expTotal)], [B("Net profit"), BM(rp.net)], [],
+      [B("Stock")], ["Gas bought in period (kg)", r2(rp.purchasesKg)], ["Gas bought in period (R)", M(rp.purchasesCost)], ["Gas in stock now (kg)", gasStock()],
+    ];
+    const prods = Object.values(rp.byProduct).sort((a, b) => (a.kg || 999) - (b.kg || 999));
+    const bySize = [[B("Item"), B("Units"), B("Kg"), B("Sales"), B("Share")],
+      ...prods.map((b) => [b.name, b.units, b.kg ? b.kg * b.units : "", M(b.revenue), { v: rp.revenue ? b.revenue / rp.revenue : 0, s: "pct" }]),
+      [B("Total"), B(rp.units), B(r2(rp.kgSold)), BM(rp.revenue)], [],
+      [B("Outlet"), B("Units"), B("Kg"), B("Sales")],
+      ...Object.entries(rp.byOutlet).map(([o, v]) => [o, v.units, r2(v.kg), M(v.revenue)])];
+    const days = [[B("Date"), B("Day"), B("Transactions"), B("Units"), B("Kg"), B("Cash"), B("Card"), B("EFT"), B("Total"), B("Expenses")]];
+    for (let d = start; d <= end; d = addDays(d, 1)) {
+      const dr = report(d, d);
+      days.push([d, parse(d).toLocaleDateString("en-ZA", { weekday: "short" }), dr.count, dr.units, r2(dr.kgSold), M(dr.byPay.cash), M(dr.byPay.card), M(dr.byPay.eft), BM(dr.revenue), M(dr.expTotal)]);
+      if (days.length > 400) break;
+    }
+    const sales = [[B("Date"), B("Time"), B("Outlet"), B("Item"), B("Kg each"), B("Qty"), B("Unit price"), B("Line total"), B("Payment"), B("Staff"), B("Status")]];
+    S.sales.filter((x) => inRange(x.date, start, end)).sort((a, b) => a.ts - b.ts).forEach((x) => x.items.forEach((i) =>
+      sales.push([x.date, timeOf(x.ts), x.outlet, i.name, i.kg || "", i.qty, M(i.unitPrice), M(i.qty * i.unitPrice), x.payment.toUpperCase(), x.staff || "", x.voided ? "VOIDED" : ""])));
+    const exps = [[B("Date"), B("Category"), B("Paid with"), B("Amount"), B("Note")],
+      ...S.expenses.filter((e) => inRange(e.date, start, end)).sort((a, b) => a.date.localeCompare(b.date)).map((e) => [e.date, e.category, e.paidWith.toUpperCase(), M(num(e.amount)), e.note || ""]),
+      [], [B("By category")], ...Object.entries(rp.byCat).map(([c, v]) => [c, "", "", M(v)])];
+    const cash = [[B("Date"), B("Float"), B("Cash sales"), B("Cash expenses"), B("Expected cash"), B("Counted"), B("Cash difference"), B("Card recorded"), B("Speedpoint total"), B("Card difference"), B("Note")],
+      ...S.cashups.filter((c) => inRange(c.date, start, end)).sort((a, b) => a.date.localeCompare(b.date)).map((c) =>
+        [c.date, M(c.float), M(c.cashSales), M(c.cashExp), M(c.expected), c.counted === null ? "" : M(c.counted), c.counted === null ? "" : M(c.cashVar), M(c.cardSales), c.speedpoint === null ? "" : M(c.speedpoint), c.speedpoint === null ? "" : M(c.cardVar), c.note || ""])];
+    const stock = [[B("Date"), B("Type"), B("Kg"), B("Cost"), B("Supplier / reason"), B("Ref")],
+      ...S.deliveries.filter((d) => inRange(d.date, start, end)).map((d) => [d.date, "Delivery", num(d.kg), M(num(d.cost)), d.supplier || "", d.ref || ""]),
+      ...S.adjustments.filter((a) => inRange(a.date, start, end)).map((a) => [a.date, "Stock take", num(a.kg), "", a.reason || "", ""])].sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+    return NeshyXLSX.build([
+      { name: "Summary", rows: summary, widths: [44, 16] },
+      { name: "By size", rows: bySize, widths: [26, 10, 10, 14, 10], freeze: 1 },
+      { name: "Daily", rows: days, widths: [12, 7, 13, 8, 9, 13, 13, 13, 14, 13], freeze: 1 },
+      { name: "Sales", rows: sales, widths: [12, 8, 12, 24, 9, 6, 12, 12, 10, 12, 9], freeze: 1 },
+      { name: "Expenses", rows: exps, widths: [12, 22, 11, 13, 30], freeze: 1 },
+      { name: "Cash-ups", rows: cash, widths: [12, 11, 12, 13, 14, 12, 15, 14, 15, 15, 30], freeze: 1 },
+      { name: "Stock", rows: stock, widths: [12, 12, 9, 13, 24, 14], freeze: 1 },
+    ]);
+  }
+  function excelName(start, end, kind) {
+    return `Neshy Trading ${kind} ${start}${start !== end ? " to " + end : ""}.xlsx`;
+  }
+  function downloadBlob(blob, name) {
+    const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name;
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  }
+  async function sendExcel(start, end, kind, share) {
+    const blob = excelWorkbook(start, end, kind), name = excelName(start, end, kind);
+    if (share) {
+      const file = new File([blob], name, { type: blob.type });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        try { await navigator.share({ files: [file], title: name, text: `${S.settings.shopName} ${kind.toLowerCase()} report` }); return; }
+        catch (e) { if (e.name === "AbortError") return; }
+      }
+      toast("Sharing isn't available here — downloading instead");
+    }
+    downloadBlob(blob, name); toast("📊 Excel report downloaded");
+  }
+
   /* ---------------- events ---------------- */
   document.addEventListener("click", async (e) => {
     const tabBtn = e.target.closest("#tabs button");
@@ -855,6 +924,16 @@
       }
       case "csv": { const [s, e2] = periodRange(); exportCSV(salesCSV(s, e2), `neshy-sales-${s}-to-${e2}.csv`); break; }
       case "csvall": exportCSV(salesCSV(), `neshy-all-sales-${today()}.csv`); break;
+      case "xlsx": case "xlsxshare": {
+        const [ps, pe] = periodRange();
+        await sendExcel(ps, pe, { day: "Daily", week: "Weekly", month: "Monthly" }[ui.period], act === "xlsxshare"); break;
+      }
+      case "xlsxday": await sendExcel(ui.todayDate, ui.todayDate, "Daily", false); break;
+      case "xlsxcash": await sendExcel(ui.cashDate, ui.cashDate, "Daily", true); break;
+      case "xlsxall": {
+        const dates = [...S.sales, ...S.expenses, ...S.deliveries].map((r) => r.date).filter(Boolean).sort();
+        await sendExcel(dates[0] || today(), today(), "All records", false); break;
+      }
       case "saveprices": {
         if (!(await askPin("Changing prices"))) return;
         $$("[data-price]").forEach((i) => { const p = P(i.dataset.price); if (p) p.price = num(i.value); });
@@ -1046,5 +1125,5 @@
   // re-run cash maths after each render of the money tab
   const _render = render;
   render = function () { _render(); if (ui.tab === "money") updateCashCalc(); };
-  window.__neshy = { syncNow, get sync() { return sync; }, get state() { return S; }, report, gasStock, listSnapshots, get ui() { return ui; } };
+  window.__neshy = { excelWorkbook, syncNow, get sync() { return sync; }, get state() { return S; }, report, gasStock, listSnapshots, get ui() { return ui; } };
 })();
