@@ -21,6 +21,11 @@ drop trigger if exists records_touch on public.records;
 create trigger records_touch before insert or update on public.records
   for each row execute function public.records_touch();
 
+-- Let the app's signed-in role use the table (needed if "Grant API access" was left unticked).
+grant usage on schema public to authenticated;
+grant select, insert, update on public.records to authenticated;
+revoke all on public.records from anon;
+
 -- Only signed-in shop accounts may read or write. Anonymous visitors get nothing.
 alter table public.records enable row level security;
 drop policy if exists "shop accounts can read"   on public.records;
