@@ -1,8 +1,8 @@
 // Online sync settings for Neshy Trading.
-// Fill in the shop's Supabase project URL and its *anon / publishable* key.
-// The anon key is designed to be public: the database only lets signed-in shop
-// accounts read or write (see supabase-setup.sql). NEVER put the service_role key here.
+// The publishable (anon) key is designed to be public: the database only lets the
+// signed-in shop account read or write (see supabase-setup.sql).
+// NEVER put the secret / service_role key or the database password here.
 window.NESHY_SYNC = {
-  url: "",      // e.g. "https://abcdefghijk.supabase.co"
-  anonKey: ""   // e.g. "eyJhbGciOi..." or "sb_publishable_..."
+  url: "https://udpzyqqmdsijzrqxmffm.supabase.co",
+  anonKey: "sb_publishable_uz_KNyAnSnwGobZJDlPIsA_Ufx7zxPg"
 };
