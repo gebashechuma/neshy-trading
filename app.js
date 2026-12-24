@@ -73,7 +73,7 @@
     return null;
   }
   let saveTimer = null;
-  function save() {
+  function saveLocal() {
     clearTimeout(saveTimer);
     saveTimer = setTimeout(async () => {
       const json = JSON.parse(JSON.stringify(S));
@@ -84,6 +84,7 @@
       try { localStorage.setItem("neshy-state", JSON.stringify(json)); } catch (e) { /* quota */ }
     }, 150);
   }
+  function save() { saveLocal(); scheduleSync(); }
   function migrate(data) {
     const base = defaults();
     const out = Object.assign(base, data);
@@ -154,6 +155,134 @@
     };
   }
 
+  /* ---------------- online sync (Supabase) ----------------
+     Every record lives in one table, "records" (id = kind:recordId, data = JSON).
+     Changes are pushed by comparing each record with the copy last synced, then
+     everything changed on the server since the last pull is pulled down.
+     The server stamps updated_at, so phone clocks don't matter. */
+  const CFG = window.NESHY_SYNC || {};
+  const SYNC_ON = !!(CFG.url && CFG.anonKey);
+  const KINDS = ["sales", "deliveries", "adjustments", "itemMoves", "expenses", "cashups", "products"];
+  let SY = { lastPull: null, synced: {}, session: null };
+  const sync = { busy: false, status: SYNC_ON ? "starting" : "off", lastOk: null, error: "", timer: null };
+
+  async function kvGet(key) {
+    try { const db = await idb(); return await new Promise((res) => { const rq = db.transaction(DB.store).objectStore(DB.store).get(key); rq.onsuccess = () => res(rq.result); rq.onerror = () => res(null); }); }
+    catch (e) { try { return JSON.parse(localStorage.getItem("neshy-" + key)); } catch (_) { return null; } }
+  }
+  async function kvSet(key, val) {
+    try { const db = await idb(); db.transaction(DB.store, "readwrite").objectStore(DB.store).put(JSON.parse(JSON.stringify(val)), key); } catch (e) { /* ignore */ }
+    try { localStorage.setItem("neshy-" + key, JSON.stringify(val)); } catch (e) { /* ignore */ }
+  }
+  const saveSync = () => kvSet("sync", SY);
+
+  async function api(path, opts = {}, auth = true) {
+    const headers = Object.assign({ apikey: CFG.anonKey, "Content-Type": "application/json" }, opts.headers || {});
+    if (auth && SY.session) headers.Authorization = "Bearer " + SY.session.access;
+    const res = await fetch(CFG.url.replace(/\/$/, "") + path, Object.assign({}, opts, { headers }));
+    const text = await res.text();
+    const body = text ? JSON.parse(text) : null;
+    if (!res.ok) { const err = new Error((body && (body.error_description || body.msg || body.message)) || res.statusText); err.status = res.status; throw err; }
+    return body;
+  }
+  function keepSession(b) {
+    SY.session = { access: b.access_token, refresh: b.refresh_token, exp: Date.now() + (b.expires_in || 3600) * 1000, email: (b.user && b.user.email) || (SY.session && SY.session.email) || "" };
+    saveSync();
+  }
+  async function signIn(email, password) {
+    keepSession(await api("/auth/v1/token?grant_type=password", { method: "POST", body: JSON.stringify({ email, password }) }, false));
+  }
+  async function freshToken() {
+    if (!SY.session) throw new Error("not signed in");
+    if (Date.now() < SY.session.exp - 120000) return;
+    try { keepSession(await api("/auth/v1/token?grant_type=refresh_token", { method: "POST", body: JSON.stringify({ refresh_token: SY.session.refresh }) }, false)); }
+    catch (e) { if (e.status === 400 || e.status === 401) { SY.session = null; saveSync(); } throw e; }
+  }
+
+  const localSets = () => {
+    const sets = {};
+    KINDS.forEach((k) => { sets[k] = new Map(S[k].map((r) => [r.id, r])); });
+    sets.settings = new Map([["main", S.settings]]);
+    return sets;
+  };
+
+  async function pushChanges() {
+    const sets = localSets(), rows = [], done = [];
+    Object.entries(sets).forEach(([kind, map]) => {
+      const was = SY.synced[kind] || (SY.synced[kind] = {});
+      map.forEach((rec, id) => { const h = JSON.stringify(rec); if (was[id] !== h) { rows.push({ id: kind + ":" + id, kind, data: rec, deleted: false }); done.push([kind, id, h]); } });
+      Object.keys(was).forEach((id) => { if (!map.has(id)) { rows.push({ id: kind + ":" + id, kind, data: null, deleted: true }); done.push([kind, id, null]); } });
+    });
+    for (let i = 0; i < rows.length; i += 400) {
+      await api("/rest/v1/records", { method: "POST", headers: { Prefer: "resolution=merge-duplicates,return=minimal" }, body: JSON.stringify(rows.slice(i, i + 400)) });
+    }
+    done.forEach(([kind, id, h]) => { if (h === null) delete SY.synced[kind][id]; else SY.synced[kind][id] = h; });
+    return rows.length;
+  }
+
+  async function pullChanges() {
+    let changed = 0;
+    for (;;) {
+      const since = SY.lastPull ? "&updated_at=gt." + encodeURIComponent(SY.lastPull) : "";
+      const rows = await api(`/rest/v1/records?select=id,kind,data,deleted,updated_at${since}&order=updated_at.asc&limit=1000`);
+      if (!rows || !rows.length) break;
+      rows.forEach((row) => {
+        const kind = row.kind, id = row.id.slice(kind.length + 1);
+        const was = SY.synced[kind] || (SY.synced[kind] = {});
+        if (kind === "settings") {
+          if (!row.deleted && row.data) { S.settings = Object.assign(defaults().settings, row.data); was[id] = JSON.stringify(S.settings); changed++; }
+        } else if (KINDS.includes(kind)) {
+          const i = S[kind].findIndex((r) => r.id === id);
+          if (row.deleted) { if (i >= 0) { S[kind].splice(i, 1); changed++; } delete was[id]; }
+          else if (row.data) {
+            const h = JSON.stringify(row.data);
+            if (i >= 0) { if (JSON.stringify(S[kind][i]) !== h) { S[kind][i] = row.data; changed++; } } else { S[kind].push(row.data); changed++; }
+            was[id] = h;
+          }
+        }
+        SY.lastPull = row.updated_at;
+      });
+      if (rows.length < 1000) break;
+    }
+    return changed;
+  }
+
+  async function syncNow(manual) {
+    if (!SYNC_ON || !SY.session || sync.busy) return;
+    if (!navigator.onLine) { sync.status = "offline"; header(); return; }
+    sync.busy = true; sync.status = "syncing"; header();
+    try {
+      await freshToken();
+      let changed = 0;
+      if (!SY.lastPull) changed += await pullChanges();   // first sync on a device: take the shop's data first
+      await pushChanges();
+      changed += await pullChanges();
+      sync.status = "ok"; sync.lastOk = Date.now(); sync.error = "";
+      await saveSync();
+      if (changed) { saveLocal(); if (idle()) render(); else header(); }
+      if (manual) toast("✅ Synced with the shop's online records");
+    } catch (e) {
+      sync.status = SY.session ? "error" : "signedout"; sync.error = e.message || String(e);
+      if (manual) toast("Sync failed: " + sync.error);
+      if (!SY.session) render();
+    } finally { sync.busy = false; header(); }
+  }
+  function scheduleSync(ms = 1500) { if (!SYNC_ON) return; clearTimeout(sync.timer); sync.timer = setTimeout(() => syncNow(false), ms); }
+
+  function syncPill() {
+    if (!SYNC_ON) return "";
+    const t = sync.lastOk ? timeOf(sync.lastOk) : "";
+    return { starting: "☁️ …", syncing: "☁️ syncing", ok: "☁️ " + t, offline: "☁️ offline", error: "☁️ ⚠️", signedout: "☁️ sign in" }[sync.status] || "";
+  }
+
+  function loginView() {
+    return `<div class="card lock" style="max-width:380px"><h2>☁️ Neshy Trading</h2><p class="muted small">Sign in with the shop account so this device shows the same records as every other device.</p>
+      <input id="loginEmail" type="email" placeholder="Email" autocomplete="username" style="letter-spacing:0;font-size:1rem;text-align:left">
+      <input id="loginPass" type="password" placeholder="Password" autocomplete="current-password" style="letter-spacing:0;font-size:1rem;text-align:left;margin-top:8px">
+      <button class="btn block" style="margin-top:12px" data-act="login">Sign in</button>
+      <p class="small bad" id="loginErr" style="margin:8px 0 0">${esc(sync.status === "signedout" && sync.error ? sync.error : "")}</p></div>`;
+  }
+
   /* ---------------- UI plumbing ---------------- */
   const ui = { tab: "sell", cart: {}, outlet: null, payment: "cash", saleDate: null, staff: "", period: "day", anchor: today(), todayDate: today(), cashDate: today() };
   let unlocked = false;
@@ -203,12 +332,14 @@
     const pill = $("#stockPill");
     pill.textContent = started ? "⛽ " + kg(st) : "⛽ set up stock";
     pill.classList.toggle("low", low);
+    const sp = $("#syncPill"); if (sp) { sp.textContent = syncPill(); sp.hidden = !SYNC_ON; sp.classList.toggle("low", ["error", "signedout"].includes(sync.status)); sp.title = sync.error || "Online sync"; }
     $("#lockBtn").hidden = !(S.settings.pin && S.settings.pinOnOpen);
   }
 
   function render() {
     header();
     const v = $("#view");
+    if (SYNC_ON && !SY.session) { v.innerHTML = loginView(); return; }
     if (S.settings.pin && S.settings.pinOnOpen && !unlocked) { v.innerHTML = lockView(); return; }
     v.innerHTML = ({ sell: sellView, today: todayView, stock: stockView, money: moneyView, reports: reportsView, settings: settingsView }[ui.tab])();
     if (ui.tab === "reports") drawChart();
@@ -580,6 +711,12 @@
         <p class="small muted" style="margin:12px 0 6px">The app also saves an automatic copy every hour (last 48 hours) on this device.</p>
         <button class="btn ghost" data-act="snapshots">Restore an hourly copy</button>
       </div>
+      <div class="card"><h2>Online sync</h2>
+        ${SYNC_ON ? `<p class="small">Signed in as <b>${esc(SY.session ? SY.session.email : "—")}</b>. Every device signed in to this account shows the same sales, stock, expenses and settings. Changes sync within seconds when online; offline changes sync when the connection returns.</p>
+          <p class="small muted">${sync.lastOk ? "Last synced " + new Date(sync.lastOk).toLocaleString("en-ZA") : "Not synced yet"}${sync.error ? ` · <span class="bad">${esc(sync.error)}</span>` : ""}</p>
+          <div class="row"><button class="btn" data-act="syncnow">Sync now</button><button class="btn ghost" data-act="logout">Sign out of this device</button></div>`
+          : `<p class="small warn">Not switched on yet — records stay on this device only. Chuma can connect the shop's online database.</p>`}
+      </div>
       <div class="card"><h2>Speedpoint (card machine)</h2>
         <p class="small">For now, choose <b>Card</b> when ringing up a sale, charge the amount on the speedpoint, and at closing enter the speedpoint's end-of-day total under <b>Cash-up</b> — the system shows any difference.</p>
         <p class="small muted">Direct link (amount sent to the machine automatically) is possible with a Yoco machine once Neshy Trading is approved for Yoco's developer integration. Ask Chuma to set it up when ready.</p>
@@ -698,9 +835,23 @@
         if (!confirm(`Go back to ${chosen.slice(5).replace("T", " ")}:00 (${snap.sales} sales)?`)) return;
         S = migrate(snap.data); save(); toast("Restored hourly copy"); render(); break;
       }
+      case "login": {
+        const email = $("#loginEmail").value.trim(), pw = $("#loginPass").value;
+        if (!email || !pw) { $("#loginErr").textContent = "Enter the email and password"; return; }
+        el.disabled = true; el.textContent = "Signing in…";
+        try { await signIn(email, pw); sync.error = ""; sync.status = "starting"; render(); await syncNow(true); render(); }
+        catch (err) { $("#loginErr").textContent = err.status === 400 ? "Wrong email or password" : "Couldn't sign in: " + err.message; el.disabled = false; el.textContent = "Sign in"; }
+        break;
+      }
+      case "syncnow": await syncNow(true); render(); break;
+      case "logout": {
+        if (!(await askPin("Signing this device out"))) return;
+        if (!confirm("Sign out? Unsynced changes on this device will be uploaded first if you're online.")) return;
+        await syncNow(false); SY.session = null; await saveSync(); sync.status = "signedout"; render(); break;
+      }
       case "reset": {
         if (!(await askPin("Deleting all data"))) return;
-        const word = prompt('This deletes every sale, delivery and expense on this device. Type DELETE to confirm.');
+        const word = prompt(SYNC_ON ? 'This deletes every record on THIS DEVICE AND the shop\'s online records for all devices. Type DELETE to confirm.' : 'This deletes every sale, delivery and expense on this device. Type DELETE to confirm.');
         if (word !== "DELETE") return;
         S = defaults(); save(); toast("All data deleted"); render(); break;
       }
@@ -790,7 +941,15 @@
   (async () => {
     const data = await load();
     S = data ? migrate(data) : defaults();
-    if (!data) save();
+    if (!data) saveLocal();
+    if (SYNC_ON) {
+      SY = Object.assign({ lastPull: null, synced: {}, session: null }, (await kvGet("sync")) || {});
+      if (!SY.session) sync.status = "signedout";
+      setInterval(() => syncNow(false), 30 * 1000);
+      window.addEventListener("online", () => syncNow(false));
+      document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") syncNow(false); });
+      setTimeout(() => syncNow(false), 300);
+    }
     render();
     if (ui.tab === "money") updateCashCalc();
     if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
@@ -811,5 +970,5 @@
   // re-run cash maths after each render of the money tab
   const _render = render;
   render = function () { _render(); if (ui.tab === "money") updateCashCalc(); };
-  window.__neshy = { get state() { return S; }, report, gasStock, listSnapshots, get ui() { return ui; } };
+  window.__neshy = { syncNow, get sync() { return sync; }, get state() { return S; }, report, gasStock, listSnapshots, get ui() { return ui; } };
 })();

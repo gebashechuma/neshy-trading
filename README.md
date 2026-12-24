@@ -22,16 +22,25 @@ A simple sales, stock and reporting system for Neshy Trading's LPG shop. It repl
 5. If you want to load past paper sheets, use **Today → Capture paper sheet**.
 6. On the shop phone or tablet, use the browser's **Add to Home Screen** option so it opens like an app.
 
-## Important: where the data lives
+## Where the data lives: online sync
 
-All records are saved **on the device you use**, in the browser's storage. Nothing is sent to any server, and nothing is stored in this GitHub repository. This means:
+Without sync, each device (and on iPhone, the home-screen app vs Safari) keeps its **own separate copy**, so they show different things. With sync switched on, every device signed in to the shop account shows **the same records**.
 
-- Use **one main device** at the shop for capturing sales.
-- **Download a backup at least weekly** (**More → Download backup**) and keep it somewhere safe, such as Google Drive or a WhatsApp message to yourself.
-- To move to a new device, open the app there and use **More → Restore**.
-- Clearing the browser's data, or losing the phone, deletes the records unless you have a backup.
+**Switching sync on (once, about 10 minutes):**
 
-A shared online database, so several phones see the same data, can be added later.
+1. Create a free account at **supabase.com**, then make a **New project** (region: South Africa / closest; save the database password somewhere safe).
+2. In the project, open **SQL Editor → New query**, paste everything from `supabase-setup.sql`, and click **Run**.
+3. Open **Authentication → Users → Add user → Create new user**. Enter the shop's email and a strong password, and tick **Auto confirm**. This is the login every device will use.
+4. Open **Project Settings → API**, and copy the **Project URL** and the **anon / publishable key**. **Never** share the `service_role` / secret key.
+5. Put those two values into `config.js` (or send them to Chuma), then push.
+6. Open the app on each device and sign in with the shop email and password.
+
+**How it behaves:**
+
+- Changes sync within seconds when online, and every 30 seconds while open.
+- Offline sales are kept on the device and upload automatically when the connection returns.
+- Prices, products, outlets, staff and the PIN are shared too.
+- Keep doing the weekly **Download backup**. The hourly on-device copies still run.
 
 ## Speedpoint (card machine)
 
