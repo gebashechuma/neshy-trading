@@ -341,7 +341,8 @@
     const v = $("#view");
     if (SYNC_ON && !SY.session) { v.innerHTML = loginView(); return; }
     if (S.settings.pin && S.settings.pinOnOpen && !unlocked) { v.innerHTML = lockView(); return; }
-    v.innerHTML = ({ sell: sellView, today: todayView, stock: stockView, money: moneyView, reports: reportsView, settings: settingsView }[ui.tab])();
+    const banner = ui.lost ? `<div class="card no-print" style="background:#fff4e6;border-color:#ffb020"><div class="row between"><div><b>🔎 ${ui.lost} record${ui.lost === 1 ? "" : "s"} from earlier copies on this device ${ui.lost === 1 ? "is" : "are"} missing.</b><div class="small muted">Tap to review and bring ${ui.lost === 1 ? "it" : "them"} back. Nothing current is removed.</div></div><button class="btn flame" data-act="recover">Review</button></div></div>` : "";
+    v.innerHTML = banner + ({ sell: sellView, today: todayView, stock: stockView, money: moneyView, reports: reportsView, settings: settingsView }[ui.tab])();
     if (ui.tab === "reports") drawChart();
   }
 
@@ -709,7 +710,8 @@
         <p class="small ${daysSince === null || daysSince > 7 ? "bad" : "muted"}">${daysSince === null ? "⚠️ Never backed up." : `Last backup ${daysSince === 0 ? "today" : daysSince + " day(s) ago"}.`} All records are stored on this device only — download a backup at least weekly and keep it on Google Drive or WhatsApp to yourself.</p>
         <div class="row"><button class="btn flame" data-act="backup">⬇️ Download backup</button><label class="btn ghost" style="margin:0;color:var(--navy)">⬆️ Restore<input type="file" id="restoreFile" accept="application/json" hidden></label><button class="btn ghost" data-act="csvall">All sales CSV</button></div>
         <p class="small muted" style="margin:12px 0 6px">The app also saves an automatic copy every hour (last 48 hours) on this device.</p>
-        <button class="btn ghost" data-act="snapshots">Restore an hourly copy</button>
+        <div class="row"><button class="btn flame" data-act="recover">🔎 Find lost records</button><button class="btn ghost" data-act="snapshots">Restore an hourly copy</button>
+        <label class="btn ghost" style="margin:0;color:var(--navy)">➕ Merge a backup file<input type="file" id="mergeFile" accept="application/json" hidden></label></div>
       </div>
       <div class="card"><h2>Online sync</h2>
         ${SYNC_ON ? `<p class="small">Signed in as <b>${esc(SY.session ? SY.session.email : "—")}</b>. Every device signed in to this account shows the same sales, stock, expenses and settings. Changes sync within seconds when online; offline changes sync when the connection returns.</p>
@@ -738,6 +740,70 @@
         save(); toast("Product added"); return null;
       });
     render();
+  }
+
+  /* ---------------- recovery: find records missing from the current data ---------------- */
+  const REC_KINDS = ["sales", "deliveries", "adjustments", "itemMoves", "expenses", "cashups", "products"];
+  async function recoverySources() {
+    const out = [];
+    try { const ls = JSON.parse(localStorage.getItem("neshy-state") || "null"); if (ls) out.push({ label: "Browser's saved copy", data: ls }); } catch (e) { /* ignore */ }
+    for (const k of await listSnapshots()) {
+      const snap = await getSnapshot(k);
+      if (snap && snap.data) { const [d, h] = k.slice(5).split("T"); out.push({ label: `Hourly copy ${shortDate(d)} ${h}:00`, data: snap.data }); }
+    }
+    return out;
+  }
+  function missingFrom(sources) {
+    const found = {}; REC_KINDS.forEach((k) => { found[k] = new Map(); });
+    const have = {}; REC_KINDS.forEach((k) => { have[k] = new Set(S[k].map((r) => r.id)); });
+    sources.forEach((src) => REC_KINDS.forEach((k) => (src.data[k] || []).forEach((r) => {
+      if (r && r.id && !have[k].has(r.id) && !found[k].has(r.id)) found[k].set(r.id, { rec: r, from: src.label });
+    })));
+    return found;
+  }
+  function recoverySummary(found) {
+    const names = { sales: "sales", deliveries: "gas deliveries", adjustments: "stock takes", itemMoves: "item stock moves", expenses: "expenses", cashups: "cash-ups", products: "products" };
+    const rows = REC_KINDS.filter((k) => found[k].size).map((k) => {
+      const recs = [...found[k].values()].map((x) => x.rec);
+      const dates = recs.map((r) => r.date).filter(Boolean).sort();
+      const money = k === "sales" ? " · " + R(recs.filter((r) => !r.voided).reduce((t, r) => t + (r.total || 0), 0)) : k === "expenses" ? " · " + R(recs.reduce((t, r) => t + num(r.amount), 0)) : "";
+      return `<tr><td>${recs.length} ${names[k]}</td><td class="small">${dates.length ? shortDate(dates[0]) + (dates[0] !== dates[dates.length - 1] ? " – " + shortDate(dates[dates.length - 1]) : "") : ""}${money}</td></tr>`;
+    });
+    return rows.join("");
+  }
+  function mergeFound(found) {
+    let n = 0;
+    REC_KINDS.forEach((k) => found[k].forEach(({ rec }) => { S[k].push(rec); n++; }));
+    return n;
+  }
+  async function checkLost() {
+    try {
+      const found = missingFrom(await recoverySources());
+      ui.lost = ["sales", "deliveries", "expenses", "cashups", "adjustments", "itemMoves"].reduce((t, k) => t + found[k].size, 0);
+      if (ui.lost && idle()) render();
+    } catch (e) { /* ignore */ }
+  }
+  async function runRecovery(extraSource) {
+    const sources = await recoverySources();
+    if (extraSource) sources.unshift(extraSource);
+    const found = missingFrom(sources);
+    const total = REC_KINDS.reduce((t, k) => t + found[k].size, 0);
+    if (!total) {
+      await modal(`<h3>🔎 Nothing missing on this device</h3><p class="small">I checked ${sources.length} saved cop${sources.length === 1 ? "y" : "ies"} on this device and every record in them is already in the app.</p>
+        <p class="small"><b>Still missing something?</b></p><ul class="small" style="padding-left:18px;margin:0">
+        <li>On <b>Today</b>, tap <b>‹</b> to go back a day — the Today screen only shows one day at a time.</li>
+        <li>Open the app the <b>other way</b> on this phone (home-screen icon vs Safari/Chrome) and run this again — each keeps its own copy.</li>
+        <li>Check any other phone, tablet or laptop that was used.</li>
+        <li>If you have a downloaded backup file, use <b>Merge a backup file</b>.</li></ul>`);
+      return;
+    }
+    let go = false;
+    await modal(`<h3>🔎 Found ${total} missing record${total === 1 ? "" : "s"}</h3>
+      <p class="small muted">These are in older copies saved on this device but not in the app now. Bringing them back adds them; nothing you have now is removed or changed.</p>
+      <table><tbody>${recoverySummary(found)}</tbody></table>`, () => { go = true; return null; });
+    if (!go) return;
+    const n = mergeFound(found); save(); render();
+    toast(`✅ Brought back ${n} record${n === 1 ? "" : "s"}`);
   }
 
   /* ---------------- events ---------------- */
@@ -821,6 +887,7 @@
         a.href = URL.createObjectURL(new Blob([JSON.stringify(S, null, 1)], { type: "application/json" }));
         a.download = `neshy-backup-${today()}.json`; a.click(); toast("Backup downloaded"); render(); break;
       }
+      case "recover": await runRecovery(); ui.lost = 0; render(); checkLost(); break;
       case "snapshots": {
         const keys = await listSnapshots();
         if (!keys.length) { toast("No hourly copies yet"); return; }
@@ -874,6 +941,14 @@
     if (t.id === "cashPick" && t.value) { ui.cashDate = t.value; render(); updateCashCalc(); }
     if (t.id === "anchorPick" && t.value) { ui.anchor = t.value; render(); }
     if (t.id === "pinOnOpen") { S.settings.pinOnOpen = t.checked; unlocked = true; save(); header(); }
+    if (t.id === "mergeFile" && t.files[0]) {
+      try {
+        const data = JSON.parse(await t.files[0].text());
+        if (!data || !Array.isArray(data.sales)) throw new Error("not a Neshy backup");
+        await runRecovery({ label: "Backup file", data });
+      } catch (err) { toast("Couldn't read file: " + err.message); }
+      t.value = "";
+    }
     if (t.id === "restoreFile" && t.files[0]) {
       if (!(await askPin("Restoring a backup"))) { t.value = ""; return; }
       try {
@@ -962,6 +1037,7 @@
       }).catch(() => {});
     }
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    setTimeout(checkLost, 1500);           // look for records missing since an earlier copy
     setTimeout(snapshot, 5000);
     setInterval(hourlyTick, HOUR);
     setInterval(minuteTick, 60 * 1000);
