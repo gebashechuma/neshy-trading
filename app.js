@@ -52,6 +52,9 @@
 
   let S = defaults();
   const DB = { name: "neshy-trading", store: "kv" };
+  // In multi-shop mode each shop's records are kept under their own key on the device.
+  let stateKey = "state";
+  const lsKey = () => (stateKey === "state" ? "neshy-state" : "neshy-" + stateKey);
   function idb() {
     return new Promise((res, rej) => {
       const rq = indexedDB.open(DB.name, 1);
@@ -64,12 +67,12 @@
     try {
       const db = await idb();
       const data = await new Promise((res, rej) => {
-        const rq = db.transaction(DB.store).objectStore(DB.store).get("state");
+        const rq = db.transaction(DB.store).objectStore(DB.store).get(stateKey);
         rq.onsuccess = () => res(rq.result); rq.onerror = () => rej(rq.error);
       });
       if (data) return data;
     } catch (e) { console.warn("IndexedDB unavailable, using localStorage", e); }
-    try { const ls = localStorage.getItem("neshy-state"); if (ls) return JSON.parse(ls); } catch (e) { /* ignore */ }
+    try { const ls = localStorage.getItem(lsKey()); if (ls) return JSON.parse(ls); } catch (e) { /* ignore */ }
     return null;
   }
   let saveTimer = null;
@@ -79,9 +82,9 @@
       const json = JSON.parse(JSON.stringify(S));
       try {
         const db = await idb();
-        db.transaction(DB.store, "readwrite").objectStore(DB.store).put(json, "state");
+        db.transaction(DB.store, "readwrite").objectStore(DB.store).put(json, stateKey);
       } catch (e) { /* fall through to localStorage */ }
-      try { localStorage.setItem("neshy-state", JSON.stringify(json)); } catch (e) { /* quota */ }
+      try { localStorage.setItem(lsKey(), JSON.stringify(json)); } catch (e) { /* quota */ }
     }, 150);
   }
   function save() { saveLocal(); scheduleSync(); }
@@ -162,8 +165,13 @@
      The server stamps updated_at, so phone clocks don't matter. */
   const CFG = window.NESHY_SYNC || {};
   const SYNC_ON = !!(CFG.url && CFG.anonKey);
+  // multiShop: one database serves many businesses (tables shops, shop_members, shop_records).
+  const MULTI = SYNC_ON && !!CFG.multiShop;
+  const TABLE = MULTI ? "shop_records" : "records";
   const KINDS = ["sales", "deliveries", "adjustments", "itemMoves", "expenses", "cashups", "products"];
-  let SY = { lastPull: null, synced: {}, session: null };
+  let SY = { lastPull: null, synced: {}, session: null, shop: null, shops: [] };
+  // global (sign-in + chosen shop) vs per-shop (what has been synced) parts of SY
+  const SY_GLOBAL = ["session", "shop", "shops"];
   const sync = { busy: false, status: SYNC_ON ? "starting" : "off", lastOk: null, error: "", timer: null };
 
   async function kvGet(key) {
@@ -174,7 +182,13 @@
     try { const db = await idb(); db.transaction(DB.store, "readwrite").objectStore(DB.store).put(JSON.parse(JSON.stringify(val)), key); } catch (e) { /* ignore */ }
     try { localStorage.setItem("neshy-" + key, JSON.stringify(val)); } catch (e) { /* ignore */ }
   }
-  const saveSync = () => kvSet("sync", SY);
+  function saveSync() {
+    if (!MULTI) return kvSet("sync", SY);
+    const g = {}, per = {};
+    Object.keys(SY).forEach((k) => { (SY_GLOBAL.includes(k) ? g : per)[k] = SY[k]; });
+    kvSet("msync", g);
+    if (SY.shop) return kvSet("msync@" + SY.shop.id, per);
+  }
 
   async function api(path, opts = {}, auth = true) {
     const headers = Object.assign({ apikey: CFG.anonKey, "Content-Type": "application/json" }, opts.headers || {});
@@ -186,7 +200,8 @@
     return body;
   }
   function keepSession(b) {
-    SY.session = { access: b.access_token, refresh: b.refresh_token, exp: Date.now() + (b.expires_in || 3600) * 1000, email: (b.user && b.user.email) || (SY.session && SY.session.email) || "" };
+    SY.session = { access: b.access_token, refresh: b.refresh_token, exp: Date.now() + (b.expires_in || 3600) * 1000,
+      email: (b.user && b.user.email) || (SY.session && SY.session.email) || "", uid: (b.user && b.user.id) || (SY.session && SY.session.uid) || "" };
     saveSync();
   }
   async function signIn(email, password) {
@@ -210,11 +225,12 @@
     const sets = localSets(), rows = [], done = [];
     Object.entries(sets).forEach(([kind, map]) => {
       const was = SY.synced[kind] || (SY.synced[kind] = {});
-      map.forEach((rec, id) => { const h = JSON.stringify(rec); if (was[id] !== h) { rows.push({ id: kind + ":" + id, kind, data: rec, deleted: false }); done.push([kind, id, h]); } });
-      Object.keys(was).forEach((id) => { if (!map.has(id)) { rows.push({ id: kind + ":" + id, kind, data: null, deleted: true }); done.push([kind, id, null]); } });
+      const scope = MULTI ? { shop_id: SY.shop.id } : {};
+      map.forEach((rec, id) => { const h = JSON.stringify(rec); if (was[id] !== h) { rows.push({ ...scope, id: kind + ":" + id, kind, data: rec, deleted: false }); done.push([kind, id, h]); } });
+      Object.keys(was).forEach((id) => { if (!map.has(id)) { rows.push({ ...scope, id: kind + ":" + id, kind, data: null, deleted: true }); done.push([kind, id, null]); } });
     });
     for (let i = 0; i < rows.length; i += 400) {
-      await api("/rest/v1/records", { method: "POST", headers: { Prefer: "resolution=merge-duplicates,return=minimal" }, body: JSON.stringify(rows.slice(i, i + 400)) });
+      await api(`/rest/v1/${TABLE}${MULTI ? "?on_conflict=shop_id,id" : ""}`, { method: "POST", headers: { Prefer: "resolution=merge-duplicates,return=minimal" }, body: JSON.stringify(rows.slice(i, i + 400)) });
     }
     done.forEach(([kind, id, h]) => { if (h === null) delete SY.synced[kind][id]; else SY.synced[kind][id] = h; });
     return rows.length;
@@ -224,13 +240,14 @@
     let changed = 0;
     for (;;) {
       const since = SY.lastPull ? "&updated_at=gt." + encodeURIComponent(SY.lastPull) : "";
-      const rows = await api(`/rest/v1/records?select=id,kind,data,deleted,updated_at${since}&order=updated_at.asc&limit=1000`);
+      const shopF = MULTI ? "&shop_id=eq." + encodeURIComponent(SY.shop.id) : "";
+      const rows = await api(`/rest/v1/${TABLE}?select=id,kind,data,deleted,updated_at${shopF}${since}&order=updated_at.asc&limit=1000`);
       if (!rows || !rows.length) break;
       rows.forEach((row) => {
         const kind = row.kind, id = row.id.slice(kind.length + 1);
         const was = SY.synced[kind] || (SY.synced[kind] = {});
         if (kind === "settings") {
-          if (!row.deleted && row.data) { S.settings = Object.assign(defaults().settings, row.data); was[id] = JSON.stringify(S.settings); changed++; }
+          if (!row.deleted && row.data) { S.settings = Object.assign(defaults().settings, row.data); if (MULTI && SY.shop) S.settings.shopName = SY.shop.name; was[id] = JSON.stringify(S.settings); changed++; }
         } else if (KINDS.includes(kind)) {
           const i = S[kind].findIndex((r) => r.id === id);
           if (row.deleted) { if (i >= 0) { S[kind].splice(i, 1); changed++; } delete was[id]; }
@@ -248,7 +265,7 @@
   }
 
   async function syncNow(manual) {
-    if (!SYNC_ON || !SY.session || sync.busy) return;
+    if (!SYNC_ON || !SY.session || sync.busy || (MULTI && !SY.shop)) return;
     if (!navigator.onLine) { sync.status = "offline"; header(); return; }
     sync.busy = true; sync.status = "syncing"; header();
     try {
@@ -269,14 +286,63 @@
   }
   function scheduleSync(ms = 1500) { if (!SYNC_ON) return; clearTimeout(sync.timer); sync.timer = setTimeout(() => syncNow(false), ms); }
 
+  async function loadShops() {
+    const rows = await api("/rest/v1/shop_members?select=role,shop_id,shops(name,active)");
+    SY.shops = (rows || []).filter((r) => !r.shops || r.shops.active !== false)
+      .map((r) => ({ id: r.shop_id, name: (r.shops && r.shops.name) || "Shop", role: r.role })).sort((a, b) => a.name.localeCompare(b.name));
+    await saveSync();
+    return SY.shops;
+  }
+  async function legacyData() {
+    // records saved by the single-shop version of the app on this device
+    const saved = stateKey; stateKey = "state";
+    try { return await load(); } finally { stateKey = saved; }
+  }
+  const countRecords = (d) => (d ? ["sales", "deliveries", "adjustments", "itemMoves", "expenses", "cashups"].reduce((t, k) => t + ((d[k] || []).length), 0) : 0);
+  async function openShop(shop) {
+    SY.shop = shop;
+    stateKey = "state@" + shop.id;
+    const per = (await kvGet("msync@" + shop.id)) || {};
+    SY.lastPull = per.lastPull || null; SY.synced = per.synced || {};
+    const data = await load();
+    S = data ? migrate(data) : defaults();
+    if (!data) {
+      // first time this shop is opened on this device: offer to bring in records saved before the switch
+      const done = await kvGet("legacyDone");
+      const old = done ? null : await legacyData();
+      if (old && countRecords(old) && !done) {
+        const ok = confirm(`This device has ${countRecords(old)} records saved before the move to shop accounts (${(old.sales || []).length} sales).\n\nAdd them to "${shop.name}"? Only say yes if they belong to this shop.`);
+        await kvSet("legacyDone", { shop: shop.id, accepted: ok, at: Date.now() });
+        if (ok) { S = migrate(old); SY.lastPull = null; SY.synced = {}; }
+      }
+    }
+    S.settings.shopName = shop.name;
+    unlocked = false; ui.cart = {};
+    saveLocal(); await saveSync();
+    sync.status = "starting"; render();
+    await syncNow(false); render(); setTimeout(checkLost, 800);
+  }
+  async function afterSignIn() {
+    const shops = await loadShops();
+    if (!shops.length) { sync.status = "noshop"; render(); return; }
+    if (shops.length === 1) return openShop(shops[0]);
+    SY.shop = null; await saveSync(); render();   // shows the shop picker
+  }
+  function shopPickerView() {
+    if (!SY.shops.length) return `<div class="card lock" style="max-width:380px"><h2>No shop yet</h2><p class="small muted">You're signed in as <b>${esc(SY.session.email)}</b>, but this account isn't linked to a shop. Ask the system administrator to add it.</p><button class="btn ghost block" data-act="logoutnow">Sign out</button></div>`;
+    return `<div class="card lock" style="max-width:420px"><h2>Choose a shop</h2><p class="small muted">Signed in as ${esc(SY.session.email)}</p>
+      ${SY.shops.map((sh) => `<button class="btn ${SY.shop && SY.shop.id === sh.id ? "flame" : "ghost"} block" style="margin-top:8px;text-align:left" data-act="pickshop" data-id="${esc(sh.id)}">🏪 ${esc(sh.name)} <span class="small muted" style="float:right">${esc(sh.role)}</span></button>`).join("")}
+      <button class="link small" style="margin-top:14px" data-act="logoutnow">Sign out</button></div>`;
+  }
+
   function syncPill() {
     if (!SYNC_ON) return "";
     const t = sync.lastOk ? timeOf(sync.lastOk) : "";
-    return { starting: "☁️ …", syncing: "☁️ syncing", ok: "☁️ " + t, offline: "☁️ offline", error: "☁️ ⚠️", signedout: "☁️ sign in" }[sync.status] || "";
+    return { starting: "☁️ …", syncing: "☁️ syncing", ok: "☁️ " + t, offline: "☁️ offline", error: "☁️ ⚠️", signedout: "☁️ sign in", noshop: "☁️ no shop" }[sync.status] || "";
   }
 
   function loginView() {
-    return `<div class="card lock" style="max-width:380px"><h2>☁️ Neshy Trading</h2><p class="muted small">Sign in with the shop account so this device shows the same records as every other device.</p>
+    return `<div class="card lock" style="max-width:380px"><h2>☁️ ${MULTI ? "Sign in" : "Neshy Trading"}</h2><p class="muted small">${MULTI ? "Sign in with your shop account. You'll see your shop's records on every device you use." : "Sign in with the shop account so this device shows the same records as every other device."}</p>
       <input id="loginEmail" type="email" placeholder="Email" autocomplete="username" style="letter-spacing:0;font-size:1rem;text-align:left">
       <input id="loginPass" type="password" placeholder="Password" autocomplete="current-password" style="letter-spacing:0;font-size:1rem;text-align:left;margin-top:8px">
       <button class="btn block" style="margin-top:12px" data-act="login">Sign in</button>
@@ -327,6 +393,7 @@
 
   function header() {
     $("#todayLabel").textContent = niceDate(today());
+    const bn = $("#brandName"); if (bn) bn.textContent = (MULTI && SY.shop ? SY.shop.name : S.settings.shopName) || "Neshy Trading";
     const st = gasStock(), started = S.deliveries.length > 0 || S.adjustments.length > 0;
     const low = started && st <= num(S.settings.lowStockKg);
     const pill = $("#stockPill");
@@ -340,6 +407,7 @@
     header();
     const v = $("#view");
     if (SYNC_ON && !SY.session) { v.innerHTML = loginView(); return; }
+    if (MULTI && !SY.shop) { v.innerHTML = shopPickerView(); return; }
     if (S.settings.pin && S.settings.pinOnOpen && !unlocked) { v.innerHTML = lockView(); return; }
     const banner = ui.lost ? `<div class="card no-print" style="background:#fff4e6;border-color:#ffb020"><div class="row between"><div><b>🔎 ${ui.lost} record${ui.lost === 1 ? "" : "s"} from earlier copies on this device ${ui.lost === 1 ? "is" : "are"} missing.</b><div class="small muted">Tap to review and bring ${ui.lost === 1 ? "it" : "them"} back. Nothing current is removed.</div></div><button class="btn flame" data-act="recover">Review</button></div></div>` : "";
     v.innerHTML = banner + ({ sell: sellView, today: todayView, stock: stockView, money: moneyView, reports: reportsView, settings: settingsView }[ui.tab])();
@@ -715,7 +783,7 @@
         <label class="btn ghost" style="margin:0;color:var(--navy)">➕ Merge a backup file<input type="file" id="mergeFile" accept="application/json" hidden></label></div>
       </div>
       <div class="card"><h2>Online sync</h2>
-        ${SYNC_ON ? `<p class="small">Signed in as <b>${esc(SY.session ? SY.session.email : "—")}</b>. Every device signed in to this account shows the same sales, stock, expenses and settings. Changes sync within seconds when online; offline changes sync when the connection returns.</p>
+        ${SYNC_ON ? `${MULTI && SY.shop ? `<p class="small">Shop: <b>${esc(SY.shop.name)}</b> <span class="tag">${esc(SY.shop.role)}</span>${SY.shops.length > 1 ? ` · <button class="link small" data-act="switchshop">switch shop</button>` : ""}</p>` : ""}<p class="small">Signed in as <b>${esc(SY.session ? SY.session.email : "—")}</b>. Every device signed in to this account shows the same sales, stock, expenses and settings. Changes sync within seconds when online; offline changes sync when the connection returns.</p>
           <p class="small muted">${sync.lastOk ? "Last synced " + new Date(sync.lastOk).toLocaleString("en-ZA") : "Not synced yet"}${sync.error ? ` · <span class="bad">${esc(sync.error)}</span>` : ""}</p>
           <div class="row"><button class="btn" data-act="syncnow">Sync now</button><button class="btn ghost" data-act="logout">Sign out of this device</button></div>`
           : `<p class="small warn">Not switched on yet — records stay on this device only. Chuma can connect the shop's online database.</p>`}
@@ -747,10 +815,10 @@
   const REC_KINDS = ["sales", "deliveries", "adjustments", "itemMoves", "expenses", "cashups", "products"];
   async function recoverySources() {
     const out = [];
-    try { const ls = JSON.parse(localStorage.getItem("neshy-state") || "null"); if (ls) out.push({ label: "Browser's saved copy", data: ls }); } catch (e) { /* ignore */ }
+    try { const ls = JSON.parse(localStorage.getItem(lsKey()) || "null"); if (ls) out.push({ label: "Browser's saved copy", data: ls }); } catch (e) { /* ignore */ }
     for (const k of await listSnapshots()) {
       const snap = await getSnapshot(k);
-      if (snap && snap.data) { const [d, h] = k.slice(5).split("T"); out.push({ label: `Hourly copy ${shortDate(d)} ${h}:00`, data: snap.data }); }
+      if (snap && snap.data) { const [d, h] = k.slice(snapPrefix().length).split("T"); out.push({ label: `Hourly copy ${shortDate(d)} ${h}:00`, data: snap.data }); }
     }
     return out;
   }
@@ -856,7 +924,8 @@
     ]);
   }
   function excelName(start, end, kind) {
-    return `Neshy Trading ${kind} ${start}${start !== end ? " to " + end : ""}.xlsx`;
+    const shop = String((MULTI && SY.shop ? SY.shop.name : S.settings.shopName) || "Neshy Trading").replace(/[^\p{L}\p{N} ._-]/gu, "").trim() || "Shop";
+    return `${shop} ${kind} ${start}${start !== end ? " to " + end : ""}.xlsx`;
   }
   function downloadBlob(blob, name) {
     const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name;
@@ -973,19 +1042,19 @@
         if (!(await askPin("Restoring an hourly copy"))) return;
         let chosen = null;
         await modal(`<h3>Hourly copies</h3><p class="muted small">Pick a point in time to go back to. This replaces the current data on this device.</p>
-          <select name="k">${keys.map((k) => { const [d, h] = k.slice(5).split("T"); return `<option value="${k}">${niceDate(d)} · ${h}:00</option>`; }).join("")}</select>`,
+          <select name="k">${keys.map((k) => { const [d, h] = k.slice(snapPrefix().length).split("T"); return `<option value="${k}">${niceDate(d)} · ${h}:00</option>`; }).join("")}</select>`,
           (fd) => { chosen = fd.k; return null; });
         if (!chosen) return;
         const snap = await getSnapshot(chosen);
         if (!snap || !snap.data) { toast("That copy couldn't be read"); return; }
-        if (!confirm(`Go back to ${chosen.slice(5).replace("T", " ")}:00 (${snap.sales} sales)?`)) return;
+        if (!confirm(`Go back to ${chosen.slice(snapPrefix().length).replace("T", " ")}:00 (${snap.sales} sales)?`)) return;
         S = migrate(snap.data); save(); toast("Restored hourly copy"); render(); break;
       }
       case "login": {
         const email = $("#loginEmail").value.trim(), pw = $("#loginPass").value;
         if (!email || !pw) { $("#loginErr").textContent = "Enter the email and password"; return; }
         el.disabled = true; el.textContent = "Signing in…";
-        try { await signIn(email, pw); sync.error = ""; sync.status = "starting"; render(); await syncNow(true); render(); }
+        try { await signIn(email, pw); sync.error = ""; sync.status = "starting"; if (MULTI) { await afterSignIn(); } else { render(); await syncNow(true); render(); } }
         catch (err) { $("#loginErr").textContent = err.status === 400 ? "Wrong email or password" : "Couldn't sign in: " + err.message; el.disabled = false; el.textContent = "Sign in"; }
         break;
       }
@@ -993,7 +1062,14 @@
       case "logout": {
         if (!(await askPin("Signing this device out"))) return;
         if (!confirm("Sign out? Unsynced changes on this device will be uploaded first if you're online.")) return;
-        await syncNow(false); SY.session = null; await saveSync(); sync.status = "signedout"; render(); break;
+        await syncNow(false); SY.session = null; if (MULTI) { SY.shop = null; SY.shops = []; } await saveSync(); sync.status = "signedout"; render(); break;
+      }
+      case "logoutnow": SY.session = null; SY.shop = null; SY.shops = []; await saveSync(); sync.status = "signedout"; render(); break;
+      case "pickshop": { const sh = SY.shops.find((x) => x.id === id); if (sh) await openShop(sh); break; }
+      case "switchshop": {
+        if (!(await askPin("Switching shop"))) return;
+        await syncNow(false); try { await loadShops(); } catch (e) { /* use cached list */ }
+        SY.shop = null; await saveSync(); render(); break;
       }
       case "reset": {
         if (!(await askPin("Deleting all data"))) return;
@@ -1050,7 +1126,8 @@
 
   async function snapshot() {
     try {
-      const db = await idb(), d = new Date(), key = `snap-${today()}T${pad(d.getHours())}`;
+      if (MULTI && !SY.shop) return;
+      const db = await idb(), d = new Date(), key = `${snapPrefix()}${today()}T${pad(d.getHours())}`;
       await new Promise((res) => {
         const tx = db.transaction(DB.store, "readwrite");
         tx.objectStore(DB.store).put({ at: d.toISOString(), sales: S.sales.length, data: JSON.parse(JSON.stringify(S)) }, key);
@@ -1060,11 +1137,12 @@
       if (old.length) { const tx = db.transaction(DB.store, "readwrite"); old.forEach((k) => tx.objectStore(DB.store).delete(k)); }
     } catch (e) { /* snapshots are best-effort */ }
   }
+  const snapPrefix = () => (MULTI && SY.shop ? `snap@${SY.shop.id}-` : "snap-");
   async function listSnapshots() {
     try {
       const db = await idb(), store = db.transaction(DB.store).objectStore(DB.store);
       const keys = await new Promise((res) => { const rq = store.getAllKeys(); rq.onsuccess = () => res(rq.result); });
-      return keys.filter((k) => String(k).startsWith("snap-")).sort().reverse();
+      return keys.filter((k) => String(k).startsWith(snapPrefix())).sort().reverse();
     } catch (e) { return []; }
   }
   async function getSnapshot(key) {
@@ -1093,11 +1171,23 @@
 
   /* ---------------- start ---------------- */
   (async () => {
-    const data = await load();
-    S = data ? migrate(data) : defaults();
-    if (!data) saveLocal();
+    if (MULTI) {
+      SY = Object.assign({ lastPull: null, synced: {}, session: null, shop: null, shops: [] }, (await kvGet("msync")) || {});
+      S = defaults();
+      if (SY.session && SY.shop) {
+        stateKey = "state@" + SY.shop.id;
+        const per = (await kvGet("msync@" + SY.shop.id)) || {};
+        SY.lastPull = per.lastPull || null; SY.synced = per.synced || {};
+        const d = await load(); S = d ? migrate(d) : defaults(); S.settings.shopName = SY.shop.name;
+        loadShops().catch(() => {});
+      } else if (SY.session) { loadShops().then(() => render()).catch(() => {}); }
+    } else {
+      const data = await load();
+      S = data ? migrate(data) : defaults();
+      if (!data) saveLocal();
+    }
     if (SYNC_ON) {
-      SY = Object.assign({ lastPull: null, synced: {}, session: null }, (await kvGet("sync")) || {});
+      if (!MULTI) SY = Object.assign({ lastPull: null, synced: {}, session: null }, (await kvGet("sync")) || {});
       if (!SY.session) sync.status = "signedout";
       setInterval(() => syncNow(false), 30 * 1000);
       window.addEventListener("online", () => syncNow(false));

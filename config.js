@@ -4,5 +4,7 @@
 // NEVER put the secret / service_role key or the database password here.
 window.NESHY_SYNC = {
   url: "https://udpzyqqmdsijzrqxmffm.supabase.co",
-  anonKey: "sb_publishable_uz_KNyAnSnwGobZJDlPIsA_Ufx7zxPg"
+  anonKey: "sb_publishable_uz_KNyAnSnwGobZJDlPIsA_Ufx7zxPg",
+  // false = Neshy only (today). true = one system for many shops (see MULTISHOP.md).
+  multiShop: false
 };
