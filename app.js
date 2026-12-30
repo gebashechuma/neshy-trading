@@ -121,6 +121,11 @@
     return n > 0 ? c / n : null;
   }
   const saleUnits = (s) => s.items.reduce((t, i) => t + i.qty, 0);
+  const PAY_METHODS = ["cash", "card", "eft"];
+  const payLabel = (m) => (m === "eft" ? "EFT" : m[0].toUpperCase() + m.slice(1));
+  // amounts paid per method; a split sale stores them in s.split, otherwise the whole total is one method
+  const payOf = (s) => (s.payment === "split" && s.split ? { cash: num(s.split.cash), card: num(s.split.card), eft: num(s.split.eft) } : { [s.payment]: s.total });
+  const payText = (s) => (s.payment === "split" && s.split ? PAY_METHODS.filter((m) => num(s.split[m])).map((m) => `${payLabel(m)} ${R(num(s.split[m]))}`).join(" + ") : payLabel(s.payment));
 
   function gasStock() {
     const inKg = S.deliveries.reduce((t, d) => t + num(d.kg), 0);
@@ -149,10 +154,11 @@
     const sales = live(S.sales).filter((s) => inRange(s.date, start, end));
     const costKg = avgCostPerKg(end);
     const byProduct = {}, byOutlet = {}, byPay = { cash: 0, card: 0, eft: 0 }, byDay = {};
-    let revenue = 0, units = 0, kgSold = 0, itemCost = 0, bulkKg = 0, exchCost = 0, exchanged = 0, filled = 0;
+    let splitCount = 0, revenue = 0, units = 0, kgSold = 0, itemCost = 0, bulkKg = 0, exchCost = 0, exchanged = 0, filled = 0;
     sales.forEach((s) => {
       revenue += s.total; units += saleUnits(s); kgSold += saleKg(s); bulkKg += bulkKgOf(s);
-      byPay[s.payment] = (byPay[s.payment] || 0) + s.total;
+      Object.entries(payOf(s)).forEach(([m, a]) => { byPay[m] = (byPay[m] || 0) + a; });
+      if (s.payment === "split") splitCount++;
       const o = byOutlet[s.outlet] || (byOutlet[s.outlet] = { revenue: 0, units: 0, kg: 0, sizes: {} });
       o.revenue += s.total; o.units += saleUnits(s); o.kg += saleKg(s);
       byDay[s.date] = (byDay[s.date] || 0) + s.total;
@@ -178,7 +184,7 @@
       bulkKg, exchanged, filled, exchCost,
       cylDelivered: visits.reduce((t, m) => t + num(m.full), 0), cylCost: visits.reduce((t, m) => t + num(m.cost), 0),
       start, end, sales, revenue, units, kgSold, costKg, cogs, gross: revenue - cogs, expTotal, net: revenue - cogs - expTotal,
-      byProduct, byOutlet, byPay, byDay, byCat, count: sales.length,
+      byProduct, byOutlet, byPay, byDay, byCat, count: sales.length, splitCount,
       purchasesKg: dels.reduce((t, d) => t + num(d.kg), 0), purchasesCost: dels.reduce((t, d) => t + num(d.cost), 0),
     };
   }
@@ -313,7 +319,7 @@
   }
 
   /* ---------------- UI plumbing ---------------- */
-  const ui = { tab: "sell", cart: {}, modes: {}, note: "", outlet: null, payment: "cash", saleDate: null, staff: "", period: "day", anchor: today(), todayDate: today(), cashDate: today() };
+  const ui = { tab: "sell", cart: {}, modes: {}, note: "", split: { cash: "", card: "", eft: "" }, outlet: null, payment: "cash", saleDate: null, staff: "", period: "day", anchor: today(), todayDate: today(), cashDate: today() };
   let unlocked = false;
 
   function toast(msg) {
@@ -414,11 +420,12 @@
           <div class="qty"><button data-act="dec" data-id="${id}">−</button><b style="min-width:22px;text-align:center">${q}</b><button data-act="add" data-id="${id}">+</button>
           <b style="min-width:76px;text-align:right">${R(q * p.price)}</b></div></div>`; }).join("") : `<div class="empty">Tap a size to start a sale</div>`}
         <div class="row between" style="margin-top:14px">
-          <div class="seg">${["cash", "card", "eft"].map((m) => `<button data-act="pay" data-v="${m}" class="${ui.payment === m ? "on" : ""}">${m === "eft" ? "EFT" : m[0].toUpperCase() + m.slice(1)}</button>`).join("")}</div>
+          <div class="seg">${[...PAY_METHODS, "split"].map((m) => `<button data-act="pay" data-v="${m}" class="${ui.payment === m ? "on" : ""}">${m === "split" ? "Split" : payLabel(m)}</button>`).join("")}</div>
           <div class="total">${R(total)}</div>
         </div>
         ${ui.payment === "cash" && total ? `<div class="row" style="margin-top:10px"><div style="flex:1"><label>Cash received</label><input id="tendered" type="number" inputmode="decimal" placeholder="e.g. ${Math.ceil(total / 50) * 50}"></div><div style="flex:1"><label>Change</label><div id="change" class="total" style="font-size:1.4rem">—</div></div></div>` : ""}
         ${ui.payment === "card" && total ? `<p class="small muted" style="margin:10px 0 0">Charge ${R(total)} on the speedpoint, then record the sale once it's approved.</p>` : ""}
+        ${ui.payment === "split" && total ? splitBox(total) : ""}
         ${total ? `<label>Note <span class="muted">(optional)</span></label><textarea id="saleNote" rows="2" maxlength="300" placeholder="e.g. customer name, cylinder serial, owes R50, delivered to…">${esc(ui.note || "")}</textarea>` : ""}
         ${S.settings.staff.length ? `<label>Served by</label><select id="staffSel">${["", ...S.settings.staff].map((s) => `<option ${s === ui.staff ? "selected" : ""}>${esc(s)}</option>`).join("")}</select>` : ""}
         <div class="row" style="margin-top:14px">
@@ -428,6 +435,25 @@
       </div>`;
   }
 
+  function splitBox(total) {
+    const sp = ui.split;
+    return `<div style="margin-top:10px"><p class="small muted" style="margin:0 0 4px">How much was paid each way? It must add up to ${R(total)}.</p>
+      <div class="row">${PAY_METHODS.map((m) => `<div style="flex:1;min-width:90px"><label>${payLabel(m)} (R)</label><input data-split="${m}" type="number" min="0" step="0.01" inputmode="decimal" value="${sp[m] === "" || sp[m] === undefined ? "" : esc(sp[m])}" placeholder="0"></div>`).join("")}</div>
+      <div class="small" id="splitStatus" style="margin-top:6px"></div>
+      <p class="small muted" style="margin:6px 0 0">Tip: type one amount and tap <b>Rest on…</b> to put the balance on the other method. Charge only the card part on the speedpoint.</p>
+      <div class="row" style="margin-top:6px">${PAY_METHODS.map((m) => `<button class="btn ghost" style="padding:8px 10px" data-act="splitrest" data-v="${m}">Rest on ${payLabel(m)}</button>`).join("")}</div></div>`;
+  }
+  function splitTotals(total) {
+    const amt = {}; PAY_METHODS.forEach((m) => { amt[m] = r2(Math.max(0, num(ui.split[m] || 0))); });
+    const paid = r2(PAY_METHODS.reduce((t, m) => t + amt[m], 0));
+    return { amt, paid, left: r2(total - paid) };
+  }
+  function updateSplitStatus() {
+    const el = $("#splitStatus"); if (!el) return;
+    const total = Object.entries(ui.cart).reduce((t, [id, q]) => t + q * (P(id)?.price || 0), 0);
+    const { paid, left } = splitTotals(total);
+    el.innerHTML = left === 0 ? `<span class="good">✓ ${R(paid)} — adds up</span>` : left > 0 ? `<span class="warn">${R(paid)} entered · ${R(left)} still to allocate</span>` : `<span class="bad">${R(paid)} entered · ${R(-left)} too much</span>`;
+  }
   function recordSale() {
     const lines = Object.entries(ui.cart).filter(([, q]) => q > 0);
     if (!lines.length) return;
@@ -445,10 +471,20 @@
     const total = items.reduce((t, i) => t + i.qty * i.unitPrice, 0);
     const date = ui.saleDate || today();
     const note = String(ui.note || "").trim();
-    S.sales.push({ id: uid(), ts: Date.now(), date, outlet: ui.outlet, items, total, payment: ui.payment, staff: ui.staff || "", ...(note ? { note } : {}), voided: false });
+    let payment = ui.payment, split = null;
+    if (payment === "split") {
+      const { amt, left } = splitTotals(total);
+      if (left !== 0) { toast(left > 0 ? `Split doesn't add up — ${R(left)} still to allocate` : `Split is ${R(-left)} more than the sale`); return; }
+      const used = PAY_METHODS.filter((m) => amt[m] > 0);
+      if (used.length === 1) payment = used[0];          // all on one method after all: record it as a normal sale
+      else split = amt;
+    }
+    S.sales.push({ id: uid(), ts: Date.now(), date, outlet: ui.outlet, items, total, payment, ...(split ? { split } : {}), staff: ui.staff || "", ...(note ? { note } : {}), voided: false });
     save();
     ui.cart = {}; ui.modes = {}; ui.note = "";
-    toast(`✅ ${R(total)} ${ui.payment} sale recorded · ${ui.outlet}`);
+    const rec = S.sales[S.sales.length - 1];
+    toast(`✅ ${R(total)} sale recorded · ${payText(rec)} · ${ui.outlet}`);
+    ui.split = { cash: "", card: "", eft: "" };
     const st = gasStock();
     if ((S.deliveries.length || S.adjustments.length) && st <= num(S.settings.lowStockKg)) setTimeout(() => toast(st < 0 ? "⚠️ Stock below zero — record the latest gas delivery" : `⚠️ Gas stock low: ${kg(st)} left`), 2700);
     render();
@@ -484,12 +520,12 @@
         <div class="kpi dark"><small>Takings</small><b>${R(rp.revenue)}</b></div>
         <div class="kpi"><small>Cylinders sold</small><b>${fmt(rp.units)}</b>${rp.exchanged ? `<span class="small muted">${rp.exchanged} exchanged · ${rp.filled} filled</span>` : ""}</div>
         <div class="kpi"><small>Gas sold</small><b>${kg(rp.kgSold)}</b></div>
-        <div class="kpi"><small>Cash · Card · EFT</small><b style="font-size:1rem">${R(rp.byPay.cash)} · ${R(rp.byPay.card)} · ${R(rp.byPay.eft)}</b></div>
+        <div class="kpi"><small>Cash · Card · EFT</small><b style="font-size:1rem">${R(rp.byPay.cash)} · ${R(rp.byPay.card)} · ${R(rp.byPay.eft)}</b>${rp.splitCount ? `<span class="small muted">incl. ${rp.splitCount} split payment${rp.splitCount === 1 ? "" : "s"}</span>` : ""}</div>
       </div>
       <div class="card"><h3>Daily sheet</h3>${tallyTable(d)}</div>
       <div class="card"><h3>Sales (${rp.count})</h3>
         ${sales.length ? sales.map((s) => `<div class="list-item ${s.voided ? "void" : ""}">
-          <div><b>${timeOf(s.ts)}</b> · ${esc(s.outlet)} <span class="tag ${s.payment}">${s.payment}</span>${s.staff ? ` <span class="muted small">by ${esc(s.staff)}</span>` : ""}
+          <div><b>${timeOf(s.ts)}</b> · ${esc(s.outlet)} <span class="tag ${s.payment}">${s.payment === "split" ? "split" : s.payment}</span>${s.payment === "split" ? ` <span class="small">${esc(payText(s))}</span>` : ""}${s.staff ? ` <span class="muted small">by ${esc(s.staff)}</span>` : ""}
           <div class="muted small">${s.items.map((i) => `${i.qty} × ${esc(i.name)}${i.mode === "exchange" ? " (exchanged)" : i.mode === "fill" && num(i.kg) >= 9 ? " (filled here)" : ""}`).join(", ")}</div>
           ${s.note ? `<div class="small" style="margin-top:2px">📝 ${esc(s.note)}</div>` : ""}</div>
           <div style="text-align:right"><b>${R(s.total)}</b><br>${s.voided ? `<span class="small bad">voided</span>` : `<button class="link small no-print" data-act="void" data-id="${s.id}">void</button>`}</div></div>`).join("")
@@ -771,7 +807,7 @@
       </tbody>${prods.length ? `<tfoot><tr><td>Total</td><td>${rp.units}</td>${anyEx ? `<td>${rp.exchanged}</td><td>${rp.filled}</td>` : ""}<td>${fmt(rp.kgSold)}</td><td>${R(rp.revenue)}</td><td></td></tr></tfoot>` : ""}</table></div></div>
       <div class="grid2">
         <div class="card"><h3>By outlet</h3><table><tbody>${Object.entries(rp.byOutlet).map(([o, v]) => `<tr><td>${esc(o)}</td><td>${v.units} units</td><td><b>${R(v.revenue)}</b></td></tr>`).join("") || `<tr><td class="muted">—</td></tr>`}</tbody></table></div>
-        <div class="card"><h3>By payment</h3><table><tbody>${["cash", "card", "eft"].map((m) => `<tr><td><span class="tag ${m}">${m}</span></td><td><b>${R(rp.byPay[m] || 0)}</b></td></tr>`).join("")}</tbody></table></div>
+        <div class="card"><h3>By payment</h3><table><tbody>${["cash", "card", "eft"].map((m) => `<tr><td><span class="tag ${m}">${m}</span></td><td><b>${R(rp.byPay[m] || 0)}</b></td></tr>`).join("")}</tbody></table>${rp.splitCount ? `<p class="small muted" style="margin:8px 0 0">Includes ${rp.splitCount} split payment${rp.splitCount === 1 ? "" : "s"}, counted under each method for the part paid that way.</p>` : ""}</div>
       </div>
       <div class="grid2">
         <div class="card"><h3>Profit</h3><table><tbody>
@@ -804,9 +840,11 @@
     a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   }
   function salesCSV(start, end) {
-    const rows = [["Date", "Time", "Outlet", "Item", "Kg each", "Qty", "Exchanged or filled", "Unit price", "Line total", "Payment", "Staff", "Note", "Voided", "Sale ID"]];
+    const rows = [["Date", "Time", "Outlet", "Item", "Kg each", "Qty", "Exchanged or filled", "Unit price", "Line total", "Payment", "Sale total", "Cash", "Card", "EFT", "Staff", "Voided", "Sale ID"]];
     S.sales.filter((s) => (!start || inRange(s.date, start, end))).sort((a, b) => a.ts - b.ts).forEach((s) => s.items.forEach((i) =>
-      rows.push([s.date, timeOf(s.ts), s.outlet, i.name, i.kg, i.qty, i.mode === "exchange" ? "exchanged" : i.kg ? "filled" : "", i.unitPrice, i.qty * i.unitPrice, s.payment, s.staff, s.note || "", s.voided ? "yes" : "", s.id])));
+      { const po = payOf(s), first = i === s.items[0];
+        rows.push([s.date, timeOf(s.ts), s.outlet, i.name, i.kg, i.qty, i.mode === "exchange" ? "exchanged" : i.kg ? "filled" : "", i.unitPrice, i.qty * i.unitPrice, payText(s),
+          first ? s.total : "", first ? po.cash || 0 : "", first ? po.card || 0 : "", first ? po.eft || 0 : "", s.staff, s.voided ? "yes" : "", s.id]); }));
     return rows;
   }
 
@@ -858,7 +896,7 @@
         <p class="small muted">Direct link (amount sent to the machine automatically) is possible with a Yoco machine once Neshy Trading is approved for Yoco's developer integration. Ask Chuma to set it up when ready.</p>
       </div>
       <div class="card"><h2>Danger zone</h2><button class="btn danger" data-act="reset">Delete all data on this device</button></div>
-      <p class="small muted" style="text-align:center">Neshy Trading system v1.2 · checks for updates hourly · ${S.sales.length} sales · ${S.deliveries.length} deliveries · ${S.expenses.length} expenses</p>`;
+      <p class="small muted" style="text-align:center">Neshy Trading system v1.3 · checks for updates hourly · ${S.sales.length} sales · ${S.deliveries.length} deliveries · ${S.expenses.length} expenses</p>`;
   }
 
   async function addProduct() {
@@ -949,7 +987,7 @@
       [{ v: `${shop} · ${label}`, s: "title" }], [`${niceDate(start)}${start !== end ? " to " + niceDate(end) : ""}`], [`Created ${made}`], [],
       [B("Sales"), BM(rp.revenue)], ["Transactions", rp.count], ["Cylinders filled / items sold", rp.units], ["Gas sold (kg)", r2(rp.kgSold)],
       ["Average sale", M(rp.count ? rp.revenue / rp.count : 0)], [],
-      [B("Paid by")], ["Cash", M(rp.byPay.cash)], ["Card (speedpoint)", M(rp.byPay.card)], ["EFT", M(rp.byPay.eft)], [],
+      [B("Paid by")], ["Cash", M(rp.byPay.cash)], ["Card (speedpoint)", M(rp.byPay.card)], ["EFT", M(rp.byPay.eft)], ...(rp.splitCount ? [[`Includes ${rp.splitCount} split payment(s), each part counted under its method`]] : []), [],
       [B("Profit")], ["Sales", M(rp.revenue)], [`Cost of gas sold (${fmt(rp.bulkKg)} kg bulk × R${fmt(r2(rp.costKg), 2)}${rp.exchanged ? ` + ${rp.exchanged} exchanged cylinders` : ""})`, M(-rp.cogs)],
       [B("Gross profit"), BM(rp.gross)], ["Expenses", M(-rp.expTotal)], [B("Net profit"), BM(rp.net)], [],
       [B("Stock")], ["Gas bought in period (kg)", r2(rp.purchasesKg)], ["Gas bought in period (R)", M(rp.purchasesCost)], ["Bulk gas in stock now (kg)", gasStock()], ["Full cylinders delivered in period", rp.cylDelivered], ["Cost of full cylinders delivered", M(rp.cylCost)],
@@ -972,9 +1010,11 @@
       days.push([d, parse(d).toLocaleDateString("en-ZA", { weekday: "short" }), dr.count, dr.units, r2(dr.kgSold), M(dr.byPay.cash), M(dr.byPay.card), M(dr.byPay.eft), BM(dr.revenue), M(dr.expTotal)]);
       if (days.length > 400) break;
     }
-    const sales = [[B("Date"), B("Time"), B("Outlet"), B("Item"), B("Kg each"), B("Qty"), B("Exchanged / filled"), B("Unit price"), B("Line total"), B("Payment"), B("Staff"), B("Note"), B("Status")]];
+    const sales = [[B("Date"), B("Time"), B("Outlet"), B("Item"), B("Kg each"), B("Qty"), B("Exchanged / filled"), B("Unit price"), B("Line total"), B("Payment"), B("Sale total"), B("Cash"), B("Card"), B("EFT"), B("Staff"), B("Status")]];
     S.sales.filter((x) => inRange(x.date, start, end)).sort((a, b) => a.ts - b.ts).forEach((x) => x.items.forEach((i) =>
-      sales.push([x.date, timeOf(x.ts), x.outlet, i.name, i.kg || "", i.qty, i.mode === "exchange" ? "Exchanged" : i.kg ? "Filled" : "", M(i.unitPrice), M(i.qty * i.unitPrice), x.payment.toUpperCase(), x.staff || "", x.note || "", x.voided ? "VOIDED" : ""])));
+      { const po = payOf(x), first = i === x.items[0];   // sale-level amounts on the sale's first line so totals add up
+        sales.push([x.date, timeOf(x.ts), x.outlet, i.name, i.kg || "", i.qty, i.mode === "exchange" ? "Exchanged" : i.kg ? "Filled" : "", M(i.unitPrice), M(i.qty * i.unitPrice),
+          x.payment === "split" ? "SPLIT" : x.payment.toUpperCase(), first ? M(x.total) : "", first ? M(po.cash || 0) : "", first ? M(po.card || 0) : "", first ? M(po.eft || 0) : "", x.staff || "", x.voided ? "VOIDED" : ""]); }));
     const exps = [[B("Date"), B("Category"), B("Paid with"), B("Amount"), B("Note")],
       ...S.expenses.filter((e) => inRange(e.date, start, end)).sort((a, b) => a.date.localeCompare(b.date)).map((e) => [e.date, e.category, e.paidWith.toUpperCase(), M(num(e.amount)), e.note || ""]),
       [], [B("By category")], ...Object.entries(rp.byCat).map(([c, v]) => [c, "", "", M(v)])];
@@ -988,7 +1028,7 @@
       { name: "Summary", rows: summary, widths: [44, 16] },
       { name: "By size", rows: bySize, widths: [26, 8, 11, 8, 10, 14, 10], freeze: 1 },
       { name: "Daily", rows: days, widths: [12, 7, 13, 8, 9, 13, 13, 13, 14, 13], freeze: 1 },
-      { name: "Sales", rows: sales, widths: [12, 8, 12, 24, 9, 6, 14, 12, 12, 10, 12, 30, 9], freeze: 1 },
+      { name: "Sales", rows: sales, widths: [12, 8, 12, 24, 9, 6, 14, 12, 12, 10, 12, 12, 12, 12, 12, 9], freeze: 1 },
       { name: "Cylinders", rows: cyl, widths: [12, 18, 14, 12, 10, 12, 12, 24], freeze: 1 },
       { name: "Expenses", rows: exps, widths: [12, 22, 11, 13, 30], freeze: 1 },
       { name: "Cash-ups", rows: cash, widths: [12, 11, 12, 13, 14, 12, 15, 14, 15, 15, 30], freeze: 1 },
@@ -1034,9 +1074,16 @@
         save(); toast(`${BULK()} kg cylinder moved to empty`); render(); break;
       }
       case "dec": ui.cart[id] = Math.max(0, (ui.cart[id] || 0) - 1); render(); break;
-      case "clear": ui.cart = {}; ui.modes = {}; ui.note = ""; render(); break;
+      case "clear": ui.cart = {}; ui.modes = {}; ui.note = ""; ui.split = { cash: "", card: "", eft: "" }; render(); break;
       case "outlet": ui.outlet = v; render(); break;
-      case "pay": ui.payment = v; render(); break;
+      case "pay": ui.payment = v; render(); updateSplitStatus(); break;
+      case "splitrest": {
+        const total = Object.entries(ui.cart).reduce((t, [pid, q]) => t + q * (P(pid)?.price || 0), 0);
+        const others = PAY_METHODS.filter((m) => m !== v).reduce((t, m) => t + Math.max(0, num(ui.split[m] || 0)), 0);
+        const rest = r2(total - others);
+        if (rest < 0) { toast("The other amounts are already more than the sale"); return; }
+        ui.split[v] = rest ? String(rest) : ""; render(); updateSplitStatus(); break;
+      }
       case "record": recordSale(); break;
       case "pickdate": {
         await modal(`<h3>Sale date</h3><p class="muted small">Use this to capture sales from an earlier day. It resets to today when you reopen the app.</p><input type="date" name="d" value="${ui.saleDate || today()}" max="${today()}">`,
@@ -1160,6 +1207,7 @@
 
   document.addEventListener("input", (e) => {
     if (e.target.id === "saleNote") { ui.note = e.target.value; return; }
+    if (e.target.dataset && e.target.dataset.split) { ui.split[e.target.dataset.split] = e.target.value; updateSplitStatus(); return; }
     if (e.target.id === "tendered") {
       const total = Object.entries(ui.cart).reduce((t, [id, q]) => t + q * (P(id)?.price || 0), 0);
       const ch = num(e.target.value) - total, out = $("#change");
@@ -1280,6 +1328,6 @@
   })();
   // re-run cash maths after each render of the money tab
   const _render = render;
-  render = function () { _render(); if (ui.tab === "money") updateCashCalc(); };
+  render = function () { _render(); if (ui.tab === "money") updateCashCalc(); if (ui.tab === "sell") updateSplitStatus(); };
   window.__neshy = { excelWorkbook, syncNow, get sync() { return sync; }, get state() { return S; }, report, gasStock, listSnapshots, get ui() { return ui; } };
 })();
