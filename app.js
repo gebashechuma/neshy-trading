@@ -45,9 +45,11 @@
       pin: "",
       pinOnOpen: false,
       lastBackup: null,
+      bulkKg: 48,          // size of the bulk cylinders used to fill small cylinders
+      lowCylinders: 2,     // warn when full cylinders of an exchange size drop to this
     },
     products: SIZES.map(([s, p]) => ({ id: "gas" + s, name: s + " kg refill", type: "refill", kg: s, price: p, cost: 0, active: true, track: false })),
-    sales: [], deliveries: [], adjustments: [], itemMoves: [], expenses: [], cashups: [],
+    sales: [], deliveries: [], adjustments: [], itemMoves: [], expenses: [], cashups: [], cylMoves: [],
   });
 
   let S = defaults();
@@ -89,7 +91,7 @@
     const base = defaults();
     const out = Object.assign(base, data);
     out.settings = Object.assign(defaults().settings, data.settings || {});
-    ["sales", "deliveries", "adjustments", "itemMoves", "expenses", "cashups"].forEach((k) => { if (!Array.isArray(out[k])) out[k] = []; });
+    ["sales", "deliveries", "adjustments", "itemMoves", "expenses", "cashups", "cylMoves"].forEach((k) => { if (!Array.isArray(out[k])) out[k] = []; });
     if (!Array.isArray(out.products) || !out.products.length) out.products = defaults().products;
     return out;
   }
@@ -98,13 +100,32 @@
   const P = (id) => S.products.find((p) => p.id === id);
   const live = (arr) => arr.filter((x) => !x.voided);
   const inRange = (d, a, b) => d >= a && d <= b;
-  const saleKg = (s) => s.items.reduce((t, i) => t + (i.kg || 0) * i.qty, 0);
+  const saleKg = (s) => s.items.reduce((t, i) => t + (i.kg || 0) * i.qty, 0);              // all gas sold
+  // gas taken from the bulk stock: everything except cylinders that were exchanged full-for-empty
+  const bulkKgOf = (s) => s.items.reduce((t, i) => t + (i.mode === "exchange" ? 0 : (i.kg || 0) * i.qty), 0);
+  const BULK = () => num(S.settings.bulkKg) || 48;
+  // sizes customers normally swap (empty in, full out); default 9 kg and up, changeable under More
+  const canExchange = (p) => !!p && p.type === "refill" && (p.exchange !== undefined ? !!p.exchange : num(p.kg) >= 9);
+  function cylStock() {
+    const st = {};
+    const at = (k) => st[k] || (st[k] = { full: 0, empty: 0, supplier: 0 });
+    S.cylMoves.forEach((m) => { const c = at(num(m.size)); c.full += num(m.full); c.empty += num(m.empty); c.supplier += num(m.supplier); });
+    live(S.sales).forEach((s) => s.items.forEach((i) => { if (i.mode === "exchange" && i.kg) { const c = at(num(i.kg)); c.full -= i.qty; c.empty += i.qty; } }));
+    return st;
+  }
+  const cylSizes = () => [...new Set([...S.products.filter((p) => p.type === "refill").map((p) => num(p.kg)), BULK(), ...S.cylMoves.map((m) => num(m.size))])].filter(Boolean).sort((a, b) => a - b);
+  const cylTracking = () => S.cylMoves.length > 0;
+  function avgCylCost(size, upTo) {
+    const ms = S.cylMoves.filter((m) => m.type === "visit" && num(m.size) === size && num(m.full) > 0 && num(m.cost) > 0 && (!upTo || m.date <= upTo));
+    const n = ms.reduce((t, m) => t + num(m.full), 0), c = ms.reduce((t, m) => t + num(m.cost), 0);
+    return n > 0 ? c / n : null;
+  }
   const saleUnits = (s) => s.items.reduce((t, i) => t + i.qty, 0);
 
   function gasStock() {
     const inKg = S.deliveries.reduce((t, d) => t + num(d.kg), 0);
     const adj = S.adjustments.reduce((t, a) => t + num(a.kg), 0);
-    const out = live(S.sales).reduce((t, s) => t + saleKg(s), 0);
+    const out = live(S.sales).reduce((t, s) => t + bulkKgOf(s), 0);
     return r2(inKg + adj - out);
   }
   function avgCostPerKg(upTo) {
@@ -120,7 +141,7 @@
   }
   function avgDailyKg(days = 14) {
     const end = today(), start = addDays(end, -(days - 1));
-    const k = live(S.sales).filter((s) => inRange(s.date, start, end)).reduce((t, s) => t + saleKg(s), 0);
+    const k = live(S.sales).filter((s) => inRange(s.date, start, end)).reduce((t, s) => t + bulkKgOf(s), 0);
     return k / days;
   }
 
@@ -128,27 +149,34 @@
     const sales = live(S.sales).filter((s) => inRange(s.date, start, end));
     const costKg = avgCostPerKg(end);
     const byProduct = {}, byOutlet = {}, byPay = { cash: 0, card: 0, eft: 0 }, byDay = {};
-    let revenue = 0, units = 0, kgSold = 0, itemCost = 0;
+    let revenue = 0, units = 0, kgSold = 0, itemCost = 0, bulkKg = 0, exchCost = 0, exchanged = 0, filled = 0;
     sales.forEach((s) => {
-      revenue += s.total; units += saleUnits(s); kgSold += saleKg(s);
+      revenue += s.total; units += saleUnits(s); kgSold += saleKg(s); bulkKg += bulkKgOf(s);
       byPay[s.payment] = (byPay[s.payment] || 0) + s.total;
       const o = byOutlet[s.outlet] || (byOutlet[s.outlet] = { revenue: 0, units: 0, kg: 0, sizes: {} });
       o.revenue += s.total; o.units += saleUnits(s); o.kg += saleKg(s);
       byDay[s.date] = (byDay[s.date] || 0) + s.total;
       s.items.forEach((i) => {
-        const b = byProduct[i.productId] || (byProduct[i.productId] = { name: i.name, kg: i.kg || 0, units: 0, revenue: 0 });
+        const b = byProduct[i.productId] || (byProduct[i.productId] = { name: i.name, kg: i.kg || 0, units: 0, revenue: 0, exch: 0, fill: 0 });
         b.units += i.qty; b.revenue += i.qty * i.unitPrice;
+        if (i.kg) {
+          if (i.mode === "exchange") { b.exch += i.qty; exchanged += i.qty; const c = avgCylCost(num(i.kg), end); exchCost += i.qty * (c !== null ? c : num(i.kg) * costKg); }
+          else { b.fill += i.qty; filled += i.qty; }
+        }
         o.sizes[i.productId] = (o.sizes[i.productId] || 0) + i.qty;
         if (!i.kg) itemCost += i.qty * num(i.unitCost);
       });
     });
-    const cogs = kgSold * costKg + itemCost;
+    const cogs = bulkKg * costKg + exchCost + itemCost;
     const exps = S.expenses.filter((e) => inRange(e.date, start, end));
     const expTotal = exps.reduce((t, e) => t + num(e.amount), 0);
     const byCat = {};
     exps.forEach((e) => { byCat[e.category] = (byCat[e.category] || 0) + num(e.amount); });
     const dels = S.deliveries.filter((d) => inRange(d.date, start, end));
+    const visits = S.cylMoves.filter((m) => m.type === "visit" && inRange(m.date, start, end));
     return {
+      bulkKg, exchanged, filled, exchCost,
+      cylDelivered: visits.reduce((t, m) => t + num(m.full), 0), cylCost: visits.reduce((t, m) => t + num(m.cost), 0),
       start, end, sales, revenue, units, kgSold, costKg, cogs, gross: revenue - cogs, expTotal, net: revenue - cogs - expTotal,
       byProduct, byOutlet, byPay, byDay, byCat, count: sales.length,
       purchasesKg: dels.reduce((t, d) => t + num(d.kg), 0), purchasesCost: dels.reduce((t, d) => t + num(d.cost), 0),
@@ -162,7 +190,8 @@
      The server stamps updated_at, so phone clocks don't matter. */
   const CFG = window.NESHY_SYNC || {};
   const SYNC_ON = !!(CFG.url && CFG.anonKey);
-  const KINDS = ["sales", "deliveries", "adjustments", "itemMoves", "expenses", "cashups", "products"];
+  const KINDS = ["sales", "deliveries", "adjustments", "itemMoves", "expenses", "cashups", "products", "cylMoves"];
+  const SYNC_SCHEMA = 2;   // bump when a new record type is added so every device re-reads the shop's records once
   let SY = { lastPull: null, synced: {}, session: null };
   const sync = { busy: false, status: SYNC_ON ? "starting" : "off", lastOk: null, error: "", timer: null };
 
@@ -284,7 +313,7 @@
   }
 
   /* ---------------- UI plumbing ---------------- */
-  const ui = { tab: "sell", cart: {}, outlet: null, payment: "cash", saleDate: null, staff: "", period: "day", anchor: today(), todayDate: today(), cashDate: today() };
+  const ui = { tab: "sell", cart: {}, modes: {}, note: "", outlet: null, payment: "cash", saleDate: null, staff: "", period: "day", anchor: today(), todayDate: today(), cashDate: today() };
   let unlocked = false;
 
   function toast(msg) {
@@ -330,7 +359,8 @@
     const st = gasStock(), started = S.deliveries.length > 0 || S.adjustments.length > 0;
     const low = started && st <= num(S.settings.lowStockKg);
     const pill = $("#stockPill");
-    pill.textContent = started ? "⛽ " + kg(st) : "⛽ set up stock";
+    pill.textContent = !started ? "⛽ set up stock" : st < 0 ? "⛽ check stock" : "⛽ " + kg(st);
+    pill.title = started ? "Bulk gas: " + kg(st) + (st < 0 ? " — record the latest delivery or do a stock take" : "") : "Gas in stock";
     pill.classList.toggle("low", low);
     const sp = $("#syncPill"); if (sp) { sp.textContent = syncPill(); sp.hidden = !SYNC_ON; sp.classList.toggle("low", ["error", "signedout"].includes(sync.status)); sp.title = sync.error || "Online sync"; }
     $("#lockBtn").hidden = !(S.settings.pin && S.settings.pinOnOpen);
@@ -377,8 +407,10 @@
         ${others.length ? `<h3 style="margin:16px 0 8px">Cylinders & accessories</h3><div class="sizes">${others.map((p) => btn(p, "other")).join("")}</div>` : ""}
       </div>
       <div class="card">
-        ${lines.length ? lines.map(([id, q]) => { const p = P(id); return `
-          <div class="cart-line"><div><b>${esc(p.name)}</b><div class="muted small">${R(p.price)} each</div></div>
+        ${lines.length ? lines.map(([id, q]) => { const p = P(id); const ex = canExchange(p); const mode = ex ? (ui.modes[id] || "exchange") : "fill";
+          const cs = ex && cylTracking() ? (cylStock()[num(p.kg)] || { full: 0 }).full : null; return `
+          <div class="cart-line"><div><b>${esc(p.name)}</b><div class="muted small">${R(p.price)} each${cs !== null && mode === "exchange" ? ` · <span class="${cs - q < 0 ? "bad" : ""}">${cs} full in store</span>` : ""}</div>
+          ${ex ? `<div class="seg" style="margin-top:6px"><button data-act="mode" data-id="${id}" data-v="exchange" class="${mode === "exchange" ? "on" : ""}">🔄 Exchanged</button><button data-act="mode" data-id="${id}" data-v="fill" class="${mode === "fill" ? "on" : ""}">⛽ Filled here</button></div>` : ""}</div>
           <div class="qty"><button data-act="dec" data-id="${id}">−</button><b style="min-width:22px;text-align:center">${q}</b><button data-act="add" data-id="${id}">+</button>
           <b style="min-width:76px;text-align:right">${R(q * p.price)}</b></div></div>`; }).join("") : `<div class="empty">Tap a size to start a sale</div>`}
         <div class="row between" style="margin-top:14px">
@@ -387,6 +419,7 @@
         </div>
         ${ui.payment === "cash" && total ? `<div class="row" style="margin-top:10px"><div style="flex:1"><label>Cash received</label><input id="tendered" type="number" inputmode="decimal" placeholder="e.g. ${Math.ceil(total / 50) * 50}"></div><div style="flex:1"><label>Change</label><div id="change" class="total" style="font-size:1.4rem">—</div></div></div>` : ""}
         ${ui.payment === "card" && total ? `<p class="small muted" style="margin:10px 0 0">Charge ${R(total)} on the speedpoint, then record the sale once it's approved.</p>` : ""}
+        ${total ? `<label>Note <span class="muted">(optional)</span></label><textarea id="saleNote" rows="2" maxlength="300" placeholder="e.g. customer name, cylinder serial, owes R50, delivered to…">${esc(ui.note || "")}</textarea>` : ""}
         ${S.settings.staff.length ? `<label>Served by</label><select id="staffSel">${["", ...S.settings.staff].map((s) => `<option ${s === ui.staff ? "selected" : ""}>${esc(s)}</option>`).join("")}</select>` : ""}
         <div class="row" style="margin-top:14px">
           <button class="btn ghost" data-act="clear" ${lines.length ? "" : "disabled"}>Clear</button>
@@ -398,16 +431,23 @@
   function recordSale() {
     const lines = Object.entries(ui.cart).filter(([, q]) => q > 0);
     if (!lines.length) return;
+    const cs = cylStock();
     for (const [id, q] of lines) {
       const p = P(id);
       if (p.track && itemQty(id) < q && !confirm(`Only ${itemQty(id)} × ${p.name} in stock. Record anyway?`)) return;
+      if (canExchange(p) && (ui.modes[id] || "exchange") === "exchange" && cylTracking()) {
+        const full = (cs[num(p.kg)] || { full: 0 }).full;
+        if (full < q && !confirm(`The system shows only ${full} full ${p.kg} kg cylinder${full === 1 ? "" : "s"} in store, but you're exchanging ${q}.\n\nIf it was filled here instead, tap Cancel and choose "Filled here". Record anyway?`)) return;
+      }
     }
-    const items = lines.map(([id, q]) => { const p = P(id); return { productId: id, name: p.name, kg: p.kg || 0, qty: q, unitPrice: p.price, unitCost: num(p.cost) }; });
+    const items = lines.map(([id, q]) => { const p = P(id);
+      return { productId: id, name: p.name, kg: p.kg || 0, qty: q, unitPrice: p.price, unitCost: num(p.cost), mode: p.type === "refill" ? (canExchange(p) ? (ui.modes[id] || "exchange") : "fill") : undefined }; });
     const total = items.reduce((t, i) => t + i.qty * i.unitPrice, 0);
     const date = ui.saleDate || today();
-    S.sales.push({ id: uid(), ts: Date.now(), date, outlet: ui.outlet, items, total, payment: ui.payment, staff: ui.staff || "", voided: false });
+    const note = String(ui.note || "").trim();
+    S.sales.push({ id: uid(), ts: Date.now(), date, outlet: ui.outlet, items, total, payment: ui.payment, staff: ui.staff || "", ...(note ? { note } : {}), voided: false });
     save();
-    ui.cart = {};
+    ui.cart = {}; ui.modes = {}; ui.note = "";
     toast(`✅ ${R(total)} ${ui.payment} sale recorded · ${ui.outlet}`);
     const st = gasStock();
     if ((S.deliveries.length || S.adjustments.length) && st <= num(S.settings.lowStockKg)) setTimeout(() => toast(st < 0 ? "⚠️ Stock below zero — record the latest gas delivery" : `⚠️ Gas stock low: ${kg(st)} left`), 2700);
@@ -442,7 +482,7 @@
       <h2>${niceDate(d)}</h2>
       <div class="kpis">
         <div class="kpi dark"><small>Takings</small><b>${R(rp.revenue)}</b></div>
-        <div class="kpi"><small>Cylinders filled</small><b>${fmt(rp.units)}</b></div>
+        <div class="kpi"><small>Cylinders sold</small><b>${fmt(rp.units)}</b>${rp.exchanged ? `<span class="small muted">${rp.exchanged} exchanged · ${rp.filled} filled</span>` : ""}</div>
         <div class="kpi"><small>Gas sold</small><b>${kg(rp.kgSold)}</b></div>
         <div class="kpi"><small>Cash · Card · EFT</small><b style="font-size:1rem">${R(rp.byPay.cash)} · ${R(rp.byPay.card)} · ${R(rp.byPay.eft)}</b></div>
       </div>
@@ -450,7 +490,8 @@
       <div class="card"><h3>Sales (${rp.count})</h3>
         ${sales.length ? sales.map((s) => `<div class="list-item ${s.voided ? "void" : ""}">
           <div><b>${timeOf(s.ts)}</b> · ${esc(s.outlet)} <span class="tag ${s.payment}">${s.payment}</span>${s.staff ? ` <span class="muted small">by ${esc(s.staff)}</span>` : ""}
-          <div class="muted small">${s.items.map((i) => `${i.qty} × ${esc(i.name)}`).join(", ")}${s.note ? " · " + esc(s.note) : ""}</div></div>
+          <div class="muted small">${s.items.map((i) => `${i.qty} × ${esc(i.name)}${i.mode === "exchange" ? " (exchanged)" : i.mode === "fill" && num(i.kg) >= 9 ? " (filled here)" : ""}`).join(", ")}</div>
+          ${s.note ? `<div class="small" style="margin-top:2px">📝 ${esc(s.note)}</div>` : ""}</div>
           <div style="text-align:right"><b>${R(s.total)}</b><br>${s.voided ? `<span class="small bad">voided</span>` : `<button class="link small no-print" data-act="void" data-id="${s.id}">void</button>`}</div></div>`).join("")
           : `<div class="empty">No sales recorded for this day.</div>`}
       </div>`;
@@ -462,10 +503,11 @@
       <div class="row"><div style="flex:1"><label>Date</label><input type="date" name="date" value="${ui.todayDate}" required></div>
       <div style="flex:1"><label>Outlet</label><select name="outlet">${S.settings.outlets.map((o) => `<option>${esc(o)}</option>`).join("")}</select></div></div>
       <div class="grid2" style="grid-template-columns:repeat(4,1fr);gap:8px">${sizes.map((p) => `<div><label>${p.kg}kg (${R(p.price)})</label><input name="q_${p.id}" type="number" min="0" inputmode="numeric" placeholder="0"></div>`).join("")}</div>
-      <label>Paid with</label><select name="payment"><option value="cash">Cash</option><option value="card">Card</option><option value="eft">EFT</option></select>`,
+      <label>Paid with</label><select name="payment"><option value="cash">Cash</option><option value="card">Card</option><option value="eft">EFT</option></select>
+      <label>9 kg and bigger were</label><select name="mode"><option value="exchange">Exchanged (full cylinder out, empty in)</option><option value="fill">Filled here from bulk gas</option></select>`,
       (fd) => {
         const items = sizes.map((p) => ({ p, q: Math.max(0, Math.floor(num(fd["q_" + p.id]))) })).filter((x) => x.q > 0)
-          .map(({ p, q }) => ({ productId: p.id, name: p.name, kg: p.kg, qty: q, unitPrice: p.price, unitCost: 0 }));
+          .map(({ p, q }) => ({ productId: p.id, name: p.name, kg: p.kg, qty: q, unitPrice: p.price, unitCost: 0, mode: canExchange(p) ? fd.mode : "fill" }));
         if (!items.length) return "Enter at least one count";
         const total = items.reduce((t, i) => t + i.qty * i.unitPrice, 0);
         S.sales.push({ id: uid(), ts: parse(fd.date).getTime() + 17 * 3600000, date: fd.date, outlet: fd.outlet, items, total, payment: fd.payment, staff: "", note: "from paper sheet", voided: false });
@@ -483,11 +525,12 @@
       ...S.deliveries.map((d) => ({ ...d, kind: "delivery", txt: `Delivery ${kg(num(d.kg))}${d.supplier ? " · " + esc(d.supplier) : ""}${d.ref ? " · " + esc(d.ref) : ""}`, val: R(num(d.cost)) })),
       ...S.adjustments.map((a) => ({ ...a, kind: "adjust", txt: `Stock take ${num(a.kg) >= 0 ? "+" : ""}${kg(num(a.kg))} · ${esc(a.reason || "")}`, val: "" })),
       ...S.itemMoves.map((m) => ({ ...m, kind: "item", txt: `${num(m.qty) >= 0 ? "Received" : "Removed"} ${Math.abs(num(m.qty))} × ${esc(P(m.productId)?.name || "item")}`, val: m.cost ? R(num(m.cost)) : "" })),
-    ].sort((a, b) => (b.date + b.ts).localeCompare(a.date + a.ts)).slice(0, 40);
-    return `
+      ...S.cylMoves.map((m) => ({ ...m, kind: "cyl", txt: cylMoveText(m), val: num(m.cost) ? R(num(m.cost)) : "" })),
+    ].sort((a, b) => (b.date + String(b.ts)).localeCompare(a.date + String(a.ts))).slice(0, 60);
+    return cylinderCard() + `
       <div class="card">
         ${!(S.deliveries.length || S.adjustments.length) ? `<p class="small warn" style="margin-top:0">Start here: do a <b>Stock take</b> to enter how much gas is on hand today, then record each delivery as it arrives.</p>` : ""}
-        <div class="row between"><h2 style="margin:0">Gas in stock</h2><span class="${low ? "bad" : "muted"} small">${low ? "⚠️ Low — order more" : "Alert below " + kg(num(S.settings.lowStockKg))}</span></div>
+        <div class="row between"><h2 style="margin:0">Bulk gas <span class="small muted" style="font-weight:400">(for filling)</span></h2><span class="${low ? "bad" : "muted"} small">${low ? "⚠️ Low — order more" : "Alert below " + kg(num(S.settings.lowStockKg))}</span></div>
         <div class="total" style="margin:6px 0">${kg(st)}</div>
         <div class="gauge ${low ? "low" : ""}"><i style="width:${Math.max(0, Math.min(100, (st / cap) * 100))}%"></i></div>
         <div class="row between small muted" style="margin-top:6px"><span>Tank ${kg(cap)}</span><span>${daysLeft !== null ? "≈ " + fmt(daysLeft, 0) + " days left at " + kg(r2(daily)) + "/day" : "No recent sales"}</span></div>
@@ -495,7 +538,8 @@
           <div class="kpi"><small>Avg cost per kg</small><b>${R(r2(avgCostPerKg()))}</b></div>
           <div class="kpi"><small>Stock value (cost)</small><b>${R(Math.round(st * avgCostPerKg()))}</b></div>
         </div>
-        <div class="row" style="margin-top:14px"><button class="btn flame" data-act="delivery">+ Gas delivery</button><button class="btn ghost" data-act="stocktake">Stock take</button></div>
+        <p class="small muted" style="margin:10px 0 0">Bulk gas comes from the ${BULK()} kg cylinders and is used for 3–7 kg fills and any cylinder marked "Filled here". Gas inside full exchange cylinders is counted in the table above, not here.</p>
+        <div class="row" style="margin-top:14px"><button class="btn ghost" data-act="delivery">+ Bulk gas delivery (kg)</button><button class="btn ghost" data-act="stocktake">Stock take (kg)</button></div>
       </div>
       <div class="card"><div class="row between"><h3 style="margin:0">Cylinders & accessories</h3><button class="btn ghost" data-act="receive" ${tracked.length ? "" : "disabled"}>+ Receive items</button></div>
         ${tracked.length ? `<table style="margin-top:8px"><thead><tr><th>Item</th><th>Price</th><th>In stock</th></tr></thead><tbody>${tracked.map((p) => { const q = itemQty(p.id); return `<tr><td>${esc(p.name)}</td><td>${R(p.price)}</td><td class="${q <= 2 ? "bad" : ""}"><b>${q}</b></td></tr>`; }).join("")}</tbody></table>`
@@ -506,6 +550,92 @@
       </div>`;
   }
 
+  function cylMoveText(m) {
+    const sz = `${num(m.size)} kg`, f = num(m.full), e = num(m.empty), sp = num(m.supplier);
+    if (m.type === "visit") return `🚚 Supplier ${m.supplierName ? "(" + esc(m.supplierName) + ") " : ""}· ${sz}: delivered ${f} full, took ${-e} empty${m.ref ? " · " + esc(m.ref) : ""}`;
+    if (m.type === "finished") return `${sz} bulk cylinder finished (full → empty)`;
+    const bits = [[f, "full"], [e, "empty"], [sp, "at supplier"]].filter(([v]) => v).map(([v, w]) => `${v > 0 ? "+" : ""}${v} ${w}`);
+    return `🧮 Cylinder count · ${sz}: ${bits.join(", ") || "no change"}${m.note ? " · " + esc(m.note) : ""}`;
+  }
+  function cylinderCard() {
+    const st = cylStock(), sizes = cylSizes(), low = num(S.settings.lowCylinders);
+    const exSizes = new Set(S.products.filter(canExchange).map((p) => num(p.kg)));
+    const rows = sizes.filter((k) => exSizes.has(k) || k === BULK() || (st[k] && (st[k].full || st[k].empty || st[k].supplier)));
+    const tot = { full: 0, empty: 0, supplier: 0 };
+    const body = rows.map((k) => {
+      const c = st[k] || { full: 0, empty: 0, supplier: 0 }; tot.full += c.full; tot.empty += c.empty; tot.supplier += c.supplier;
+      const isLow = cylTracking() && exSizes.has(k) && c.full <= low;
+      return `<tr><td><b>${k} kg</b>${k === BULK() ? ` <span class="tag">bulk</span>` : exSizes.has(k) ? ` <span class="tag">exchange</span>` : ""}</td>
+        <td class="${c.full < 0 || isLow ? "bad" : ""}"><b>${c.full}</b>${isLow ? " ⚠️" : ""}</td><td class="${c.empty < 0 ? "bad" : ""}">${c.empty}</td>
+        <td title="${c.supplier < 0 ? "You hold more of the supplier's cylinders than they hold of yours" : ""}">${c.supplier}</td><td><b>${c.full + c.empty + c.supplier}</b></td></tr>`;
+    }).join("");
+    const b48 = st[BULK()] || { full: 0 };
+    return `<div class="card">
+      <div class="row between"><h2 style="margin:0">Cylinders</h2><span class="small muted">Full and empty in store, and at the supplier</span></div>
+      ${!cylTracking() ? `<p class="small warn">Start here: tap <b>Count cylinders</b> and enter how many full and empty cylinders of each size are in the store today, and how many the supplier has. After that, sales and supplier visits keep it up to date.</p>` : ""}
+      <div class="scroll"><table style="margin-top:8px"><thead><tr><th>Size</th><th>Full</th><th>Empty</th><th>At supplier</th><th>Owned</th></tr></thead>
+        <tbody>${body}</tbody><tfoot><tr><td>Total</td><td>${tot.full}</td><td>${tot.empty}</td><td>${tot.supplier}</td><td>${tot.full + tot.empty + tot.supplier}</td></tr></tfoot></table></div>
+      <p class="small muted" style="margin:8px 0 0">Exchange sale: full −1, empty +1. Supplier visit: full in, empties out (and counted as "at supplier" until they come back full).${rows.some((k) => (st[k] || {}).supplier < 0) ? " A minus under <b>At supplier</b> means you're holding that many of the supplier's cylinders." : ""}${rows.some((k) => (st[k] || {}).full < 0) ? ` <span class="bad">A minus under <b>Full</b> means more were exchanged than the system had — record the supplier visit or do a count.</span>` : ""}</p>
+      <div class="row" style="margin-top:12px"><button class="btn flame" data-act="cylvisit">🚚 Supplier visit</button><button class="btn ghost" data-act="cylcount">🧮 Count cylinders</button>
+      ${b48.full > 0 ? `<button class="btn ghost" data-act="cylfinished">${BULK()} kg cylinder finished</button>` : ""}</div>
+    </div>`;
+  }
+  async function supplierVisit() {
+    const exSizes = new Set(S.products.filter(canExchange).map((p) => num(p.kg)));
+    const sizes = cylSizes().filter((k) => exSizes.has(k) || k === BULK());
+    const st = cylStock();
+    const suppliers = [...new Set([...S.deliveries.map((d) => d.supplier), ...S.cylMoves.map((m) => m.supplierName)].filter(Boolean))];
+    await modal(`<h3>🚚 Supplier visit</h3><p class="muted small">Enter what the supplier dropped off (full) and what they took away (empty). Leave a size blank if nothing changed.</p>
+      <div class="row"><div style="flex:1"><label>Date</label><input type="date" name="date" value="${today()}" required></div><div style="flex:1"><label>Supplier</label><input name="supplier" list="suppliers2" value="${esc(suppliers[0] || "")}"></div></div>
+      <datalist id="suppliers2">${suppliers.map((x) => `<option>${esc(x)}</option>`).join("")}</datalist>
+      <div class="scroll"><table style="margin-top:10px"><thead><tr><th>Size</th><th>Full in</th><th>Empty out</th><th>Cost (R)</th></tr></thead><tbody>
+      ${sizes.map((k) => `<tr><td><b>${k} kg</b><div class="small muted">${(st[k] || { empty: 0 }).empty} empty here</div></td>
+        <td><input name="f_${k}" type="number" min="0" inputmode="numeric" placeholder="0" style="width:70px"></td>
+        <td><input name="e_${k}" type="number" min="0" inputmode="numeric" placeholder="0" style="width:70px"></td>
+        <td><input name="c_${k}" type="number" min="0" step="0.01" inputmode="decimal" placeholder="total" style="width:96px"></td></tr>`).join("")}
+      </tbody></table></div>
+      <label>Invoice / ref</label><input name="ref">
+      <p class="small muted">Full ${BULK()} kg cylinders also add ${BULK()} kg each to the bulk gas.</p>`,
+      (fd) => {
+        const date = fd.date || today(), supplierName = fd.supplier.trim(), ref = fd.ref.trim(); let n = 0;
+        for (const k of sizes) {
+          const f = Math.max(0, Math.floor(num(fd["f_" + k]))), e = Math.max(0, Math.floor(num(fd["e_" + k]))), c = Math.max(0, num(fd["c_" + k]));
+          if (!f && !e) continue;
+          const id = uid(); let delId = null;
+          if (k === BULK() && f) { delId = uid(); S.deliveries.push({ id: delId, ts: String(Date.now()), date, kg: f * k, cost: c, supplier: supplierName, ref, cylMove: id }); }
+          S.cylMoves.push({ id, ts: String(Date.now()) + n, date, type: "visit", size: k, full: f, empty: -e, supplier: e - f, cost: k === BULK() ? 0 : c, supplierName, ref, deliveryId: delId });
+          n++;
+        }
+        if (!n) return "Enter at least one number";
+        save(); toast("🚚 Supplier visit saved"); return null;
+      });
+    render();
+  }
+  async function countCylinders() {
+    const st = cylStock(), exSizes = new Set(S.products.filter(canExchange).map((p) => num(p.kg)));
+    const sizes = cylSizes().filter((k) => exSizes.has(k) || k === BULK() || (st[k] && (st[k].full || st[k].empty || st[k].supplier)) || S.products.some((p) => p.type === "refill" && num(p.kg) === k));
+    await modal(`<h3>🧮 Count cylinders</h3><p class="muted small">Count what's physically in the store and enter it. The system records any difference. Cylinders the shop doesn't own (customers' own cylinders) aren't counted.</p>
+      <div class="scroll"><table><thead><tr><th>Size</th><th>Full</th><th>Empty</th><th>At supplier</th></tr></thead><tbody>
+      ${sizes.map((k) => { const c = st[k] || { full: 0, empty: 0, supplier: 0 }; return `<tr><td><b>${k} kg</b></td>
+        <td><input name="f_${k}" type="number" inputmode="numeric" value="${c.full}" style="width:70px"></td>
+        <td><input name="e_${k}" type="number" inputmode="numeric" value="${c.empty}" style="width:70px"></td>
+        <td><input name="s_${k}" type="number" inputmode="numeric" value="${c.supplier}" style="width:70px"></td></tr>`; }).join("")}
+      </tbody></table></div><label>Note</label><input name="note" placeholder="e.g. opening count, month-end count">`,
+      (fd) => {
+        let n = 0; const date = today();
+        for (const k of sizes) {
+          const c = st[k] || { full: 0, empty: 0, supplier: 0 };
+          const df = Math.floor(num(fd["f_" + k])) - c.full, de = Math.floor(num(fd["e_" + k])) - c.empty, ds = Math.floor(num(fd["s_" + k])) - c.supplier;
+          if (!df && !de && !ds) continue;
+          S.cylMoves.push({ id: uid(), ts: String(Date.now()) + n, date, type: "count", size: k, full: df, empty: de, supplier: ds, note: fd.note.trim() || (cylTracking() ? "count" : "opening count") });
+          n++;
+        }
+        if (!n && cylTracking()) { toast("Everything matches — nothing to change"); return null; }
+        if (!n) S.cylMoves.push({ id: uid(), ts: String(Date.now()), date, type: "count", size: BULK(), full: 0, empty: 0, supplier: 0, note: "opening count (all zero)" });
+        save(); toast(n ? `Cylinder count saved (${n} size${n === 1 ? "" : "s"} adjusted)` : "Opening count saved"); return null;
+      });
+    render();
+  }
   async function addDelivery() {
     await modal(`<h3>Gas delivery</h3>
       <div class="row"><div style="flex:1"><label>Date</label><input type="date" name="date" value="${today()}" required></div><div style="flex:1"><label>Kg received</label><input name="kg" type="number" step="0.1" min="0" inputmode="decimal" required></div></div>
@@ -617,6 +747,7 @@
     const prev = report(ps, pe);
     const delta = (cur, old) => old ? `<span class="small ${cur >= old ? "good" : "bad"}">${cur >= old ? "▲" : "▼"} ${fmt(Math.abs((cur - old) / old) * 100, 0)}%</span>` : "";
     const prods = Object.entries(rp.byProduct).sort((a, b) => (a[1].kg || 999) - (b[1].kg || 999));
+    const anyEx = prods.some(([, b]) => b.exch);
     const days = Math.max(1, daysBetween(s, e > today() ? today() : e) + 1);
     return `
       <div class="row between no-print" style="margin-bottom:10px">
@@ -632,12 +763,12 @@
         <div class="kpi"><small>Cylinders filled</small><b>${fmt(rp.units)}</b>${delta(rp.units, prev.units)}</div>
         <div class="kpi"><small>Gas sold</small><b>${kg(rp.kgSold)}</b><span class="small muted">${ui.period !== "day" ? kg(r2(rp.kgSold / days)) + "/day" : ""}</span></div>
         <div class="kpi"><small>Transactions</small><b>${rp.count}</b><span class="small muted">${rp.count ? "avg " + R(Math.round(rp.revenue / rp.count)) : ""}</span></div>
-        <div class="kpi"><small>Gas bought</small><b>${kg(rp.purchasesKg)}</b><span class="small muted">${R(rp.purchasesCost)}</span></div>
+        <div class="kpi"><small>Gas bought</small><b>${kg(rp.purchasesKg)}</b><span class="small muted">${R(rp.purchasesCost)}${rp.cylDelivered ? ` + ${rp.cylDelivered} full cylinders ${R(rp.cylCost)}` : ""}</span></div>
       </div>
       ${ui.period !== "day" ? `<div class="card"><h3>Sales per day</h3><svg class="chart" id="chart" viewBox="0 0 600 180" preserveAspectRatio="none" data-start="${s}" data-end="${e}"></svg></div>` : ""}
-      <div class="card"><h3>By size</h3><div class="scroll"><table><thead><tr><th>Item</th><th>Units</th><th>Kg</th><th>Sales</th><th>Share</th></tr></thead><tbody>
-        ${prods.length ? prods.map(([, b]) => `<tr><td>${esc(b.name)}</td><td>${b.units}</td><td>${b.kg ? fmt(b.kg * b.units) : "–"}</td><td>${R(b.revenue)}</td><td>${rp.revenue ? fmt((b.revenue / rp.revenue) * 100, 0) + "%" : ""}</td></tr>`).join("") : `<tr><td colspan="5" class="empty">No sales in this period</td></tr>`}
-      </tbody>${prods.length ? `<tfoot><tr><td>Total</td><td>${rp.units}</td><td>${fmt(rp.kgSold)}</td><td>${R(rp.revenue)}</td><td></td></tr></tfoot>` : ""}</table></div></div>
+      <div class="card"><h3>By size</h3><div class="scroll"><table><thead><tr><th>Item</th><th>Units</th>${anyEx ? "<th>Exch.</th><th>Filled</th>" : ""}<th>Kg</th><th>Sales</th><th>Share</th></tr></thead><tbody>
+        ${prods.length ? prods.map(([, b]) => `<tr><td>${esc(b.name)}</td><td>${b.units}</td>${anyEx ? `<td>${b.exch || "·"}</td><td>${b.kg ? b.fill || "·" : "–"}</td>` : ""}<td>${b.kg ? fmt(b.kg * b.units) : "–"}</td><td>${R(b.revenue)}</td><td>${rp.revenue ? fmt((b.revenue / rp.revenue) * 100, 0) + "%" : ""}</td></tr>`).join("") : `<tr><td colspan="7" class="empty">No sales in this period</td></tr>`}
+      </tbody>${prods.length ? `<tfoot><tr><td>Total</td><td>${rp.units}</td>${anyEx ? `<td>${rp.exchanged}</td><td>${rp.filled}</td>` : ""}<td>${fmt(rp.kgSold)}</td><td>${R(rp.revenue)}</td><td></td></tr></tfoot>` : ""}</table></div></div>
       <div class="grid2">
         <div class="card"><h3>By outlet</h3><table><tbody>${Object.entries(rp.byOutlet).map(([o, v]) => `<tr><td>${esc(o)}</td><td>${v.units} units</td><td><b>${R(v.revenue)}</b></td></tr>`).join("") || `<tr><td class="muted">—</td></tr>`}</tbody></table></div>
         <div class="card"><h3>By payment</h3><table><tbody>${["cash", "card", "eft"].map((m) => `<tr><td><span class="tag ${m}">${m}</span></td><td><b>${R(rp.byPay[m] || 0)}</b></td></tr>`).join("")}</tbody></table></div>
@@ -645,7 +776,7 @@
       <div class="grid2">
         <div class="card"><h3>Profit</h3><table><tbody>
           <tr><td>Sales</td><td>${R(rp.revenue)}</td></tr>
-          <tr><td>Cost of gas sold <span class="muted small">(${kg(rp.kgSold)} × ${R(r2(rp.costKg))})</span></td><td>− ${R(Math.round(rp.cogs))}</td></tr>
+          <tr><td>Cost of gas sold <span class="muted small">(${kg(rp.bulkKg)} bulk × ${R(r2(rp.costKg))}${rp.exchanged ? ` + ${rp.exchanged} exchanged cylinders` : ""})</span></td><td>− ${R(Math.round(rp.cogs))}</td></tr>
           <tr><td><b>Gross profit</b></td><td><b>${R(Math.round(rp.gross))}</b></td></tr>
           <tr><td>Expenses</td><td>− ${R(rp.expTotal)}</td></tr>
           <tr><td><b>Net profit</b></td><td><b class="${rp.net < 0 ? "bad" : "good"}">${R(Math.round(rp.net))}</b></td></tr>
@@ -673,9 +804,9 @@
     a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   }
   function salesCSV(start, end) {
-    const rows = [["Date", "Time", "Outlet", "Item", "Kg each", "Qty", "Unit price", "Line total", "Payment", "Staff", "Voided", "Sale ID"]];
+    const rows = [["Date", "Time", "Outlet", "Item", "Kg each", "Qty", "Exchanged or filled", "Unit price", "Line total", "Payment", "Staff", "Note", "Voided", "Sale ID"]];
     S.sales.filter((s) => (!start || inRange(s.date, start, end))).sort((a, b) => a.ts - b.ts).forEach((s) => s.items.forEach((i) =>
-      rows.push([s.date, timeOf(s.ts), s.outlet, i.name, i.kg, i.qty, i.unitPrice, i.qty * i.unitPrice, s.payment, s.staff, s.voided ? "yes" : "", s.id])));
+      rows.push([s.date, timeOf(s.ts), s.outlet, i.name, i.kg, i.qty, i.mode === "exchange" ? "exchanged" : i.kg ? "filled" : "", i.unitPrice, i.qty * i.unitPrice, s.payment, s.staff, s.note || "", s.voided ? "yes" : "", s.id])));
     return rows;
   }
 
@@ -686,10 +817,11 @@
     const daysSince = st.lastBackup ? daysBetween(st.lastBackup.slice(0, 10), today()) : null;
     return `
       <div class="card"><h2>Prices & products</h2><p class="muted small">Price changes apply to new sales only — past sales keep the price they were sold at.</p>
-        <div class="scroll"><table><thead><tr><th>Item</th><th>Price (R)</th><th>Cost (R)</th><th>Active</th><th></th></tr></thead><tbody>
+        <div class="scroll"><table><thead><tr><th>Item</th><th>Price (R)</th><th>Cost (R)</th><th title="Usually exchanged full-for-empty">Exchange</th><th>Active</th><th></th></tr></thead><tbody>
         ${sorted.map((p) => `<tr><td>${esc(p.name)}${p.track ? ` <span class="tag">stock</span>` : ""}</td>
           <td><input data-price="${p.id}" type="number" step="0.01" value="${p.price}" style="width:96px;text-align:right"></td>
           <td>${p.type === "refill" ? `<span class="muted small">per kg</span>` : `<input data-cost="${p.id}" type="number" step="0.01" value="${p.cost || 0}" style="width:86px;text-align:right">`}</td>
+          <td>${p.type === "refill" ? `<input data-exch="${p.id}" type="checkbox" ${canExchange(p) ? "checked" : ""} style="width:auto">` : ""}</td>
           <td><input data-active="${p.id}" type="checkbox" ${p.active ? "checked" : ""} style="width:auto"></td>
           <td>${p.type === "refill" ? "" : `<button class="link small" data-act="delprod" data-id="${p.id}">remove</button>`}</td></tr>`).join("")}
         </tbody></table></div>
@@ -700,6 +832,7 @@
         <label>Staff names (optional, comma separated)</label><input id="setStaff" value="${esc(st.staff.join(", "))}" placeholder="e.g. Neshy, Thabo">
         <div class="row"><div style="flex:1"><label>Low stock alert (kg)</label><input id="setLow" type="number" value="${st.lowStockKg}"></div><div style="flex:1"><label>Tank / storage capacity (kg)</label><input id="setCap" type="number" value="${st.tankCapacityKg}"></div></div>
         <label>Cost per kg before first delivery is recorded (R)</label><input id="setCost" type="number" step="0.01" value="${st.defaultCostPerKg}">
+        <div class="row"><div style="flex:1"><label>Bulk cylinder size (kg)</label><input id="setBulk" type="number" value="${st.bulkKg || 48}"></div><div style="flex:1"><label>Warn when full cylinders drop to</label><input id="setLowCyl" type="number" value="${st.lowCylinders ?? 2}"></div></div>
         <button class="btn" style="margin-top:12px" data-act="savesettings">Save settings</button>
       </div>
       <div class="card"><h2>Security</h2>
@@ -725,7 +858,7 @@
         <p class="small muted">Direct link (amount sent to the machine automatically) is possible with a Yoco machine once Neshy Trading is approved for Yoco's developer integration. Ask Chuma to set it up when ready.</p>
       </div>
       <div class="card"><h2>Danger zone</h2><button class="btn danger" data-act="reset">Delete all data on this device</button></div>
-      <p class="small muted" style="text-align:center">Neshy Trading system v1.1 · checks for updates hourly · ${S.sales.length} sales · ${S.deliveries.length} deliveries · ${S.expenses.length} expenses</p>`;
+      <p class="small muted" style="text-align:center">Neshy Trading system v1.2 · checks for updates hourly · ${S.sales.length} sales · ${S.deliveries.length} deliveries · ${S.expenses.length} expenses</p>`;
   }
 
   async function addProduct() {
@@ -744,7 +877,7 @@
   }
 
   /* ---------------- recovery: find records missing from the current data ---------------- */
-  const REC_KINDS = ["sales", "deliveries", "adjustments", "itemMoves", "expenses", "cashups", "products"];
+  const REC_KINDS = ["sales", "deliveries", "adjustments", "itemMoves", "expenses", "cashups", "products", "cylMoves"];
   async function recoverySources() {
     const out = [];
     try { const ls = JSON.parse(localStorage.getItem("neshy-state") || "null"); if (ls) out.push({ label: "Browser's saved copy", data: ls }); } catch (e) { /* ignore */ }
@@ -763,7 +896,7 @@
     return found;
   }
   function recoverySummary(found) {
-    const names = { sales: "sales", deliveries: "gas deliveries", adjustments: "stock takes", itemMoves: "item stock moves", expenses: "expenses", cashups: "cash-ups", products: "products" };
+    const names = { sales: "sales", deliveries: "gas deliveries", adjustments: "stock takes", itemMoves: "item stock moves", expenses: "expenses", cashups: "cash-ups", products: "products", cylMoves: "cylinder moves" };
     const rows = REC_KINDS.filter((k) => found[k].size).map((k) => {
       const recs = [...found[k].values()].map((x) => x.rec);
       const dates = recs.map((r) => r.date).filter(Boolean).sort();
@@ -780,7 +913,7 @@
   async function checkLost() {
     try {
       const found = missingFrom(await recoverySources());
-      ui.lost = ["sales", "deliveries", "expenses", "cashups", "adjustments", "itemMoves"].reduce((t, k) => t + found[k].size, 0);
+      ui.lost = ["sales", "deliveries", "expenses", "cashups", "adjustments", "itemMoves", "cylMoves"].reduce((t, k) => t + found[k].size, 0);
       if (ui.lost && idle()) render();
     } catch (e) { /* ignore */ }
   }
@@ -817,14 +950,20 @@
       [B("Sales"), BM(rp.revenue)], ["Transactions", rp.count], ["Cylinders filled / items sold", rp.units], ["Gas sold (kg)", r2(rp.kgSold)],
       ["Average sale", M(rp.count ? rp.revenue / rp.count : 0)], [],
       [B("Paid by")], ["Cash", M(rp.byPay.cash)], ["Card (speedpoint)", M(rp.byPay.card)], ["EFT", M(rp.byPay.eft)], [],
-      [B("Profit")], ["Sales", M(rp.revenue)], [`Cost of gas sold (${fmt(rp.kgSold)} kg × R${fmt(r2(rp.costKg), 2)})`, M(-rp.cogs)],
+      [B("Profit")], ["Sales", M(rp.revenue)], [`Cost of gas sold (${fmt(rp.bulkKg)} kg bulk × R${fmt(r2(rp.costKg), 2)}${rp.exchanged ? ` + ${rp.exchanged} exchanged cylinders` : ""})`, M(-rp.cogs)],
       [B("Gross profit"), BM(rp.gross)], ["Expenses", M(-rp.expTotal)], [B("Net profit"), BM(rp.net)], [],
-      [B("Stock")], ["Gas bought in period (kg)", r2(rp.purchasesKg)], ["Gas bought in period (R)", M(rp.purchasesCost)], ["Gas in stock now (kg)", gasStock()],
+      [B("Stock")], ["Gas bought in period (kg)", r2(rp.purchasesKg)], ["Gas bought in period (R)", M(rp.purchasesCost)], ["Bulk gas in stock now (kg)", gasStock()], ["Full cylinders delivered in period", rp.cylDelivered], ["Cost of full cylinders delivered", M(rp.cylCost)],
     ];
+    const cs = cylStock();
+    const cyl = [[B("Size"), B("Full in store"), B("Empty in store"), B("At supplier"), B("Owned")],
+      ...cylSizes().filter((k) => cs[k]).map((k) => [`${k} kg`, cs[k].full, cs[k].empty, cs[k].supplier, cs[k].full + cs[k].empty + cs[k].supplier]),
+      [], [B("Cylinder moves in period")], [B("Date"), B("Type"), B("Size"), B("Full"), B("Empty"), B("At supplier"), B("Cost"), B("Supplier / note")],
+      ...S.cylMoves.filter((m) => inRange(m.date, start, end)).sort((a, b) => a.date.localeCompare(b.date)).map((m) =>
+        [m.date, { visit: "Supplier visit", count: "Count", finished: "Bulk cylinder finished" }[m.type] || m.type, `${num(m.size)} kg`, num(m.full), num(m.empty), num(m.supplier), num(m.cost) ? M(num(m.cost)) : "", m.supplierName || m.note || ""])];
     const prods = Object.values(rp.byProduct).sort((a, b) => (a.kg || 999) - (b.kg || 999));
-    const bySize = [[B("Item"), B("Units"), B("Kg"), B("Sales"), B("Share")],
-      ...prods.map((b) => [b.name, b.units, b.kg ? b.kg * b.units : "", M(b.revenue), { v: rp.revenue ? b.revenue / rp.revenue : 0, s: "pct" }]),
-      [B("Total"), B(rp.units), B(r2(rp.kgSold)), BM(rp.revenue)], [],
+    const bySize = [[B("Item"), B("Units"), B("Exchanged"), B("Filled"), B("Kg"), B("Sales"), B("Share")],
+      ...prods.map((b) => [b.name, b.units, b.exch || 0, b.kg ? b.fill || 0 : "", b.kg ? b.kg * b.units : "", M(b.revenue), { v: rp.revenue ? b.revenue / rp.revenue : 0, s: "pct" }]),
+      [B("Total"), B(rp.units), B(rp.exchanged), B(rp.filled), B(r2(rp.kgSold)), BM(rp.revenue)], [],
       [B("Outlet"), B("Units"), B("Kg"), B("Sales")],
       ...Object.entries(rp.byOutlet).map(([o, v]) => [o, v.units, r2(v.kg), M(v.revenue)])];
     const days = [[B("Date"), B("Day"), B("Transactions"), B("Units"), B("Kg"), B("Cash"), B("Card"), B("EFT"), B("Total"), B("Expenses")]];
@@ -833,9 +972,9 @@
       days.push([d, parse(d).toLocaleDateString("en-ZA", { weekday: "short" }), dr.count, dr.units, r2(dr.kgSold), M(dr.byPay.cash), M(dr.byPay.card), M(dr.byPay.eft), BM(dr.revenue), M(dr.expTotal)]);
       if (days.length > 400) break;
     }
-    const sales = [[B("Date"), B("Time"), B("Outlet"), B("Item"), B("Kg each"), B("Qty"), B("Unit price"), B("Line total"), B("Payment"), B("Staff"), B("Status")]];
+    const sales = [[B("Date"), B("Time"), B("Outlet"), B("Item"), B("Kg each"), B("Qty"), B("Exchanged / filled"), B("Unit price"), B("Line total"), B("Payment"), B("Staff"), B("Note"), B("Status")]];
     S.sales.filter((x) => inRange(x.date, start, end)).sort((a, b) => a.ts - b.ts).forEach((x) => x.items.forEach((i) =>
-      sales.push([x.date, timeOf(x.ts), x.outlet, i.name, i.kg || "", i.qty, M(i.unitPrice), M(i.qty * i.unitPrice), x.payment.toUpperCase(), x.staff || "", x.voided ? "VOIDED" : ""])));
+      sales.push([x.date, timeOf(x.ts), x.outlet, i.name, i.kg || "", i.qty, i.mode === "exchange" ? "Exchanged" : i.kg ? "Filled" : "", M(i.unitPrice), M(i.qty * i.unitPrice), x.payment.toUpperCase(), x.staff || "", x.note || "", x.voided ? "VOIDED" : ""])));
     const exps = [[B("Date"), B("Category"), B("Paid with"), B("Amount"), B("Note")],
       ...S.expenses.filter((e) => inRange(e.date, start, end)).sort((a, b) => a.date.localeCompare(b.date)).map((e) => [e.date, e.category, e.paidWith.toUpperCase(), M(num(e.amount)), e.note || ""]),
       [], [B("By category")], ...Object.entries(rp.byCat).map(([c, v]) => [c, "", "", M(v)])];
@@ -847,9 +986,10 @@
       ...S.adjustments.filter((a) => inRange(a.date, start, end)).map((a) => [a.date, "Stock take", num(a.kg), "", a.reason || "", ""])].sort((a, b) => String(a[0]).localeCompare(String(b[0])));
     return NeshyXLSX.build([
       { name: "Summary", rows: summary, widths: [44, 16] },
-      { name: "By size", rows: bySize, widths: [26, 10, 10, 14, 10], freeze: 1 },
+      { name: "By size", rows: bySize, widths: [26, 8, 11, 8, 10, 14, 10], freeze: 1 },
       { name: "Daily", rows: days, widths: [12, 7, 13, 8, 9, 13, 13, 13, 14, 13], freeze: 1 },
-      { name: "Sales", rows: sales, widths: [12, 8, 12, 24, 9, 6, 12, 12, 10, 12, 9], freeze: 1 },
+      { name: "Sales", rows: sales, widths: [12, 8, 12, 24, 9, 6, 14, 12, 12, 10, 12, 30, 9], freeze: 1 },
+      { name: "Cylinders", rows: cyl, widths: [12, 18, 14, 12, 10, 12, 12, 24], freeze: 1 },
       { name: "Expenses", rows: exps, widths: [12, 22, 11, 13, 30], freeze: 1 },
       { name: "Cash-ups", rows: cash, widths: [12, 11, 12, 13, 14, 12, 15, 14, 15, 15, 30], freeze: 1 },
       { name: "Stock", rows: stock, widths: [12, 12, 9, 13, 24, 14], freeze: 1 },
@@ -885,8 +1025,16 @@
     switch (act) {
       case "unlock": if ($("#unlockPin").value === S.settings.pin) { unlocked = true; render(); } else toast("Wrong PIN"); break;
       case "add": ui.cart[id] = (ui.cart[id] || 0) + 1; render(); break;
+      case "mode": ui.modes[id] = v; render(); break;
+      case "cylvisit": supplierVisit(); break;
+      case "cylcount": countCylinders(); break;
+      case "cylfinished": {
+        if (!confirm(`Mark one full ${BULK()} kg cylinder as finished (now empty)?`)) return;
+        S.cylMoves.push({ id: uid(), ts: String(Date.now()), date: today(), type: "finished", size: BULK(), full: -1, empty: 1, supplier: 0 });
+        save(); toast(`${BULK()} kg cylinder moved to empty`); render(); break;
+      }
       case "dec": ui.cart[id] = Math.max(0, (ui.cart[id] || 0) - 1); render(); break;
-      case "clear": ui.cart = {}; render(); break;
+      case "clear": ui.cart = {}; ui.modes = {}; ui.note = ""; render(); break;
       case "outlet": ui.outlet = v; render(); break;
       case "pay": ui.payment = v; render(); break;
       case "record": recordSale(); break;
@@ -910,8 +1058,12 @@
       case "receive": receiveItems(); break;
       case "delmove": {
         if (!(await askPin("Deleting a stock record")) || !confirm("Delete this stock record?")) return;
-        const key = { delivery: "deliveries", adjust: "adjustments", item: "itemMoves" }[el.dataset.kind];
-        S[key] = S[key].filter((x) => x.id !== id); save(); render(); break;
+        const key = { delivery: "deliveries", adjust: "adjustments", item: "itemMoves", cyl: "cylMoves" }[el.dataset.kind];
+        const rec = S[key].find((x) => x.id === id);
+        S[key] = S[key].filter((x) => x.id !== id);
+        if (rec && rec.deliveryId) S.deliveries = S.deliveries.filter((x) => x.id !== rec.deliveryId);   // 48 kg visit also added bulk gas
+        if (rec && rec.cylMove) S.cylMoves = S.cylMoves.filter((x) => x.id !== rec.cylMove);
+        save(); render(); break;
       }
       case "savecash": saveCashup(el); break;
       case "expense": addExpense(); break;
@@ -939,6 +1091,7 @@
         $$("[data-price]").forEach((i) => { const p = P(i.dataset.price); if (p) p.price = num(i.value); });
         $$("[data-cost]").forEach((i) => { const p = P(i.dataset.cost); if (p) p.cost = num(i.value); });
         $$("[data-active]").forEach((i) => { const p = P(i.dataset.active); if (p) p.active = i.checked; });
+        $$("[data-exch]").forEach((i) => { const p = P(i.dataset.exch); if (p) p.exchange = i.checked; });
         save(); toast("Prices saved"); render(); break;
       }
       case "addprod": if (await askPin("Adding a product")) addProduct(); break;
@@ -951,7 +1104,8 @@
         const outlets = $("#setOutlets").value.split(",").map((x) => x.trim()).filter(Boolean);
         if (!outlets.length) { toast("Add at least one outlet"); return; }
         Object.assign(S.settings, { outlets, staff: $("#setStaff").value.split(",").map((x) => x.trim()).filter(Boolean),
-          lowStockKg: num($("#setLow").value), tankCapacityKg: num($("#setCap").value), defaultCostPerKg: num($("#setCost").value) });
+          lowStockKg: num($("#setLow").value), tankCapacityKg: num($("#setCap").value), defaultCostPerKg: num($("#setCost").value),
+          bulkKg: num($("#setBulk").value) || 48, lowCylinders: Math.max(0, Math.floor(num($("#setLowCyl").value))) });
         save(); toast("Settings saved"); render(); break;
       }
       case "setpin": {
@@ -1005,6 +1159,7 @@
   });
 
   document.addEventListener("input", (e) => {
+    if (e.target.id === "saleNote") { ui.note = e.target.value; return; }
     if (e.target.id === "tendered") {
       const total = Object.entries(ui.cart).reduce((t, [id, q]) => t + q * (P(id)?.price || 0), 0);
       const ch = num(e.target.value) - total, out = $("#change");
@@ -1098,6 +1253,7 @@
     if (!data) saveLocal();
     if (SYNC_ON) {
       SY = Object.assign({ lastPull: null, synced: {}, session: null }, (await kvGet("sync")) || {});
+      if ((SY.schema || 1) < SYNC_SCHEMA) { SY.lastPull = null; SY.schema = SYNC_SCHEMA; saveSync(); }   // re-read everything once
       if (!SY.session) sync.status = "signedout";
       setInterval(() => syncNow(false), 30 * 1000);
       window.addEventListener("online", () => syncNow(false));
